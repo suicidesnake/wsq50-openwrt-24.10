@@ -8,9 +8,12 @@ Why: other IPQ4019 devices are reported to reboot at random on 25.12.x but not o
 ([#22793](https://github.com/openwrt/openwrt/issues/22793), [#27032](https://github.com/openwrt/openwrt/issues/27032)).
 
 - `patches/0001`: WSQ50 support by Jason Gaunt, from [openwrt PR #14028](https://github.com/openwrt/openwrt/pull/14028), unchanged.
-- `patches/0002`: stores settings in the eMMC `rootfs_data` partition and uses the upgrade script from the
+- `patches/0002`: switches to the device description and upgrade script from the
   [WSQ50 support merged upstream](https://github.com/openwrt/openwrt/commit/2f3c6d41d48349e6519d2ac4762296c0ff3ba996),
-  so upgrades to and from current snapshots carry settings over. Also adds the board data package and a kernel size limit.
+  adapted to kernel 6.6. Settings live in the large eMMC partition, which the device tree names `rootfs_data`,
+  so upgrades from current snapshots can carry settings over (the 5 GHz backhaul radio path must be changed, see below).
 - `files/`: with no saved settings, the unit acts as a plain access point (DHCP client, no DHCP server).
 
 Images are built by GitHub Actions; see the artifacts of the latest run. OpenWrt is licensed under GPL-2.0.
+
+Settings from a kernel 6.18 snapshot: change `soc/40000000.pcie/` to `soc/40000000.pci/` in `/etc/config/wireless`.
