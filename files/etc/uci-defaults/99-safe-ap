@@ -1,0 +1,27 @@
+#!/bin/sh
+# Only when no saved settings were restored: act as a plain access point.
+# All ports are bridged, the address comes from the main router, no DHCP server runs.
+case "$(uci -q get network.lan.ipaddr)" in
+	192.168.1.1|192.168.1.1/24) ;;
+	*) exit 0 ;;
+esac
+
+uci -q batch <<-EOF
+	set network.lan.proto='dhcp'
+	delete network.lan.ipaddr
+	delete network.lan.netmask
+	delete network.lan.ip6assign
+	add_list network.@device[0].ports='wan'
+	delete network.wan
+	delete network.wan6
+	set dhcp.lan.ignore='1'
+	delete dhcp.lan.dhcpv6
+	delete dhcp.lan.ra
+	commit network
+	commit dhcp
+EOF
+
+for s in dnsmasq odhcpd firewall; do
+	[ -x "/etc/init.d/$s" ] && "/etc/init.d/$s" disable
+done
+exit 0
