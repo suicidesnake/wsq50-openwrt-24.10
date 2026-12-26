@@ -27,7 +27,7 @@ jobs:
           for p in repo/patches/*.patch; do git -C openwrt apply "../$p"; done
           v=6.6$(sed -n 's/^LINUX_VERSION-6.6 = //p' openwrt/include/kernel-6.6 2>/dev/null || sed -n 's/^LINUX_VERSION-6.6 = //p' openwrt/target/linux/generic/kernel-6.6)
           echo "kernel $v"
-          curl -sfL "https://cdn.kernel.org/pub/linux/kernel/v6.x/linux-$v.tar.xz" | tar xJ --wildcards "linux-$v/arch/arm/boot/dts/qcom/*" "linux-$v/include/dt-bindings/*"
+          curl -sfL "https://cdn.kernel.org/pub/linux/kernel/v6.x/linux-$v.tar.xz" | tar xJ --wildcards "linux-$v/arch/arm/boot/dts/qcom/*" "linux-$v/include/dt-bindings/*" "linux-$v/include/uapi/linux/input-event-codes.h"
           cp -r openwrt/target/linux/generic/files/include "linux-$v/" 2>/dev/null || true
           cp -r openwrt/target/linux/ipq40xx/files-6.6/. "linux-$v/"
           cp -r openwrt/target/linux/ipq40xx/files/. "linux-$v/" 2>/dev/null || true
