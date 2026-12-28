@@ -36,7 +36,7 @@ jobs:
       - name: Official configuration
         working-directory: openwrt
         run: |
-          curl -fsS https://downloads.openwrt.org/snapshots/targets/ipq40xx/generic/config.buildinfo | grep -vE '^CONFIG_(IB|SDK|MAKE_TOOLCHAIN|JSON_CYCLONEDX_SBOM)=' > .config
+          cp ../repo/hotfix/official.config .config
           echo 'CONFIG_PACKAGE_kmod-ipqess-hotfix=m' >> .config
           make defconfig
           grep -E 'ALL_KMODS|ipqess-hotfix' .config

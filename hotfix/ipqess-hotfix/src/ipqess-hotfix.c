@@ -17,11 +17,15 @@
 #include <linux/dma-mapping.h>
 #include <linux/dsa/oob.h>
 #include <linux/if_vlan.h>
+#include <linux/ip.h>
+#include <linux/ipv6.h>
 #include <linux/module.h>
 #include <linux/phylink.h>
 #include <linux/platform_device.h>
 #include <linux/rtnetlink.h>
 #include <linux/skbuff.h>
+#include <linux/tcp.h>
+#include <linux/workqueue.h>
 #include <net/checksum.h>
 #include <net/dsa.h>
 #include <net/ip6_checksum.h>
@@ -44,6 +48,7 @@ static bool hotfix_exiting;
 COUNTER(tx_stale_slot, "TX slots reused before they were cleaned");
 COUNTER(rx_invalid, "RX buffers completed without a valid descriptor");
 COUNTER(rx_late_dma, "held RX buffers that the hardware wrote to afterwards");
+COUNTER(rx_partial, "RX packets seen before all their buffers were complete");
 COUNTER(rx_bad_length, "RX descriptor count and length that do not match");
 COUNTER(rx_no_buffer, "RX completions without a buffer");
 COUNTER(rx_no_tag, "RX packets dropped without memory for the port tag");
@@ -156,6 +161,7 @@ struct ipqess_held {
 	struct sk_buff *skb;
 	dma_addr_t dma;
 	u16 length;
+	u8 rrd[IPQESS_RRD_SIZE];
 };
 
 static struct ipqess_held held[IPQESS_NETDEV_QUEUES][HOLD_SIZE];
@@ -163,35 +169,34 @@ static unsigned int held_next[IPQESS_NETDEV_QUEUES];
 
 static void ipqess_release_held(struct ipqess_rx_ring *rx_ring, struct ipqess_held *h)
 {
-	struct ipqess_rx_desc *rd;
-
 	if (!h->skb)
 		return;
 
 	dma_unmap_single(rx_ring->ppdev, h->dma, h->length, DMA_FROM_DEVICE);
-	rd = (struct ipqess_rx_desc *)h->skb->data;
-	if (rd->rrd7 & cpu_to_le16(IPQESS_RRD_DESC_VALID))
+	if (memcmp(h->rrd, h->skb->data, IPQESS_RRD_SIZE))
 		ipqess_note(rx_late_dma, "hardware wrote to an RX buffer after its completion");
 	dev_kfree_skb_any(h->skb);
 	h->skb = NULL;
 }
 
-static void ipqess_hold(struct ipqess_rx_ring *rx_ring, struct sk_buff *skb,
-			dma_addr_t dma, u16 length)
+static void ipqess_hold(struct ipqess_rx_ring *rx_ring, struct ipqess_buf *buf)
 {
 	unsigned int *next = &held_next[rx_ring->ring_id];
 	struct ipqess_held *h = &held[rx_ring->ring_id][*next];
 
 	ipqess_release_held(rx_ring, h);
-	h->skb = skb;
-	h->dma = dma;
-	h->length = length;
+	h->skb = xchg(&buf->skb, NULL);
+	h->dma = buf->dma;
+	h->length = buf->length;
+	memcpy(h->rrd, h->skb->data, IPQESS_RRD_SIZE);
+	dma_sync_single_for_device(rx_ring->ppdev, h->dma, IPQESS_RRD_SIZE,
+				   DMA_FROM_DEVICE);
 	*next = (*next + 1) % HOLD_SIZE;
 }
 
 static int ipqess_rx_poll(struct ipqess_rx_ring *rx_ring, int budget)
 {
-	u32 length = 0, num_desc, tail, rx_ring_tail, ready;
+	u32 length, num_desc, tail, next, rx_ring_tail, i;
 	int done = 0;
 
 	rx_ring_tail = rx_ring->tail;
@@ -203,22 +208,24 @@ static int ipqess_rx_poll(struct ipqess_rx_ring *rx_ring, int budget)
 	while (done < budget) {
 		struct dsa_oob_tag_info *tag_info;
 		struct ipqess_rx_desc *rd;
+		struct sk_buff *skb, *skb_prev;
 		struct ipqess_buf *buf;
-		struct sk_buff *skb;
+		int size_remaining;
+		bool bad;
 
 		if (rx_ring_tail == tail)
 			break;
 
 		buf = &rx_ring->buf[rx_ring_tail];
-		rx_ring_tail = IPQESS_NEXT_IDX(rx_ring_tail, IPQESS_RX_RING_SIZE);
+		next = IPQESS_NEXT_IDX(rx_ring_tail, IPQESS_RX_RING_SIZE);
 		num_desc = 1;
 
-		skb = xchg(&buf->skb, NULL);
-		if (unlikely(!skb)) {
+		if (unlikely(!buf->skb)) {
 			ipqess_note(rx_no_buffer, "RX completion without a buffer");
+			rx_ring_tail = next;
 			goto skip;
 		}
-		rd = (struct ipqess_rx_desc *)skb->data;
+		rd = (struct ipqess_rx_desc *)buf->skb->data;
 
 		/* Check the descriptor while the buffer is still mapped. If it is
 		 * not valid the hardware may not be done with this buffer, so it
@@ -228,65 +235,81 @@ static int ipqess_rx_poll(struct ipqess_rx_ring *rx_ring, int budget)
 					DMA_FROM_DEVICE);
 		if (unlikely(!(READ_ONCE(rd->rrd7) & cpu_to_le16(IPQESS_RRD_DESC_VALID)))) {
 			ipqess_note(rx_invalid, "RX descriptor not valid, buffer held back");
-			ipqess_hold(rx_ring, skb, buf->dma, buf->length);
+			ipqess_hold(rx_ring, buf);
+			rx_ring_tail = next;
 			goto skip;
 		}
 
-		dma_unmap_single(rx_ring->ppdev, buf->dma, buf->length, DMA_FROM_DEVICE);
-
-		num_desc = le16_to_cpu(rd->rrd1) & IPQESS_RRD_NUM_RFD_MASK;
+		num_desc = max_t(u32, le16_to_cpu(rd->rrd1) & IPQESS_RRD_NUM_RFD_MASK, 1);
 		length = le16_to_cpu(rd->rrd6) & IPQESS_RRD_PKT_SIZE_MASK;
-		ready = (tail + IPQESS_RX_RING_SIZE - rx_ring_tail) % IPQESS_RX_RING_SIZE;
 
-		if (unlikely(!num_desc || num_desc - 1 > ready ||
-			     (num_desc > 1 && length < IPQESS_RX_FIRST_SIZE) ||
-			     length > IPQESS_RX_FIRST_SIZE +
-				      (num_desc - 1) * IPQESS_RX_HEAD_BUFF_SIZE)) {
+		/* Not all buffers of this packet are complete: look again later */
+		if (unlikely(num_desc - 1 >
+			     (tail + IPQESS_RX_RING_SIZE - next) % IPQESS_RX_RING_SIZE)) {
+			ipqess_note(rx_partial, "RX packet not complete yet");
+			dma_sync_single_for_device(rx_ring->ppdev, buf->dma,
+						   IPQESS_RRD_SIZE, DMA_FROM_DEVICE);
+			break;
+		}
+
+		/* The packet owns its buffers from here on, the ring forgets them */
+		skb = NULL;
+		skb_prev = NULL;
+		size_remaining = length;
+		bad = false;
+		for (i = 0; i < num_desc; i++) {
+			struct sk_buff *part;
+			int size;
+
+			buf = &rx_ring->buf[rx_ring_tail];
+			rx_ring_tail = IPQESS_NEXT_IDX(rx_ring_tail, IPQESS_RX_RING_SIZE);
+
+			part = xchg(&buf->skb, NULL);
+			if (unlikely(!part)) {
+				ipqess_note(rx_no_buffer, "RX completion without a buffer");
+				bad = true;
+				continue;
+			}
+			dma_unmap_single(rx_ring->ppdev, buf->dma, buf->length,
+					 DMA_FROM_DEVICE);
+
+			if (!i) {
+				skb = part;
+				skb_reserve(skb, IPQESS_RRD_SIZE);
+				size = min_t(int, size_remaining, IPQESS_RX_FIRST_SIZE);
+				skb_put(skb, size);
+				size_remaining -= size;
+				continue;
+			}
+
+			size = min_t(int, size_remaining, IPQESS_RX_HEAD_BUFF_SIZE);
+			if (!size) {
+				/* a removed VLAN tag can leave the last one empty */
+				dev_kfree_skb_any(part);
+				continue;
+			}
+			skb_put(part, size);
+			size_remaining -= size;
+			part->next = NULL;
+			if (skb_prev)
+				skb_prev->next = part;
+			else
+				skb_shinfo(skb)->frag_list = part;
+			skb_prev = part;
+
+			skb->len += size;
+			skb->data_len += size;
+			skb->truesize += part->truesize;
+		}
+
+		if (unlikely(bad || size_remaining || length < ETH_HLEN)) {
 			ipqess_note(rx_bad_length, "RX descriptor count and length do not match");
 			dev_kfree_skb_any(skb);
-			num_desc = 1;
 			goto skip;
 		}
 
-		skb_reserve(skb, IPQESS_RRD_SIZE);
-		if (num_desc > 1) {
-			struct sk_buff *skb_prev = NULL;
-			int size_remaining = length - IPQESS_RX_FIRST_SIZE;
-			int i;
-
-			skb_put(skb, IPQESS_RX_FIRST_SIZE);
-
-			for (i = 1; i < num_desc; i++) {
-				struct sk_buff *frag;
-
-				buf = &rx_ring->buf[rx_ring_tail];
-				rx_ring_tail = IPQESS_NEXT_IDX(rx_ring_tail, IPQESS_RX_RING_SIZE);
-
-				/* the skb now owns this buffer, the ring must forget it */
-				frag = xchg(&buf->skb, NULL);
-				if (unlikely(!frag)) {
-					ipqess_note(rx_no_buffer, "RX completion without a buffer");
-					continue;
-				}
-				dma_unmap_single(rx_ring->ppdev, buf->dma, buf->length,
-						 DMA_FROM_DEVICE);
-
-				skb_put(frag, min(size_remaining, IPQESS_RX_HEAD_BUFF_SIZE));
-				size_remaining -= frag->len;
-				frag->next = NULL;
-				if (skb_prev)
-					skb_prev->next = frag;
-				else
-					skb_shinfo(skb)->frag_list = frag;
-				skb_prev = frag;
-
-				skb->len += frag->len;
-				skb->data_len += frag->len;
-				skb->truesize += frag->truesize;
-			}
-		} else {
-			skb_put(skb, length);
-		}
+		/* skb_reserve() moved the data, the descriptor is still in front of it */
+		rd = (struct ipqess_rx_desc *)(skb->data - IPQESS_RRD_SIZE);
 
 		skb->dev = rx_ring->ess->netdev;
 		skb->protocol = eth_type_trans(skb, rx_ring->ess->netdev);
@@ -422,6 +445,8 @@ static int ipqess_tx_complete(struct ipqess_tx_ring *tx_ring, int budget)
 	ipqess_w32(tx_ring->ess, IPQESS_REG_TX_SW_CONS_IDX_Q(tx_ring->idx),
 		   tx_ring->tail);
 
+	netdev_tx_completed_queue(tx_ring->nq, done, total);
+
 	/* pairs with the recheck in ipqess_xmit() */
 	smp_mb();
 	if (netif_tx_queue_stopped(tx_ring->nq)) {
@@ -429,8 +454,6 @@ static int ipqess_tx_complete(struct ipqess_tx_ring *tx_ring, int budget)
 			   tx_ring->idx);
 		netif_tx_wake_queue(tx_ring->nq);
 	}
-
-	netdev_tx_completed_queue(tx_ring->nq, done, total);
 
 	return done;
 }
@@ -755,27 +778,39 @@ static void ipqess_switch(struct ipqess *ess, const struct net_device_ops *ops,
 			  int (*rx_poll)(struct napi_struct *napi, int budget),
 			  work_func_t refill)
 {
+	bool running = netif_running(ess->netdev);
 	int i, j;
 
 	ASSERT_RTNL();
 
-	for (i = 0; i < IPQESS_NETDEV_QUEUES; i++)
-		disable_work_sync(&ess->rx_refill[i].refill_work);
+	/* ipqess_hotfix_stop() has already stopped everything of a closed device */
+	if (running) {
+		for (i = 0; i < IPQESS_NETDEV_QUEUES; i++)
+			disable_work_sync(&ess->rx_refill[i].refill_work);
 
-	netif_tx_disable(ess->netdev);
-	ipqess_mask_irqs(ess, 0);
-	for (i = 0; i < IPQESS_NETDEV_QUEUES; i++) {
-		napi_disable(&ess->tx_ring[i].napi_tx);
-		napi_disable(&ess->rx_ring[i].napi_rx);
+		ipqess_mask_irqs(ess, 0);
+		for (i = 0; i < IPQESS_NETDEV_QUEUES; i++) {
+			napi_disable(&ess->tx_ring[i].napi_tx);
+			napi_disable(&ess->rx_ring[i].napi_rx);
+		}
+		/* a poll that was just finishing may have unmasked its IRQ */
+		ipqess_mask_irqs(ess, 0);
+		/* last, because a TX poll can wake the queues */
+		netif_tx_disable(ess->netdev);
 	}
-	/* a poll that was just finishing may have unmasked its IRQ */
-	ipqess_mask_irqs(ess, 0);
 
 	for (i = 0; i < IPQESS_NETDEV_QUEUES; i++) {
+		int missing = 0;
+
 		/* the original code leaves pointers to freed skbs behind */
 		for (j = 0; j < IPQESS_TX_RING_SIZE; j++)
 			if (!(ess->tx_ring[i].buf[j].flags & IPQESS_DESC_LAST))
 				ess->tx_ring[i].buf[j].skb = NULL;
+
+		/* and its count of missing RX buffers can be wrong */
+		for (j = 0; j < IPQESS_RX_RING_SIZE; j++)
+			missing += !ess->rx_ring[i].buf[j].skb;
+		atomic_set(&ess->rx_ring[i].refill_count, missing);
 
 		WRITE_ONCE(ess->tx_ring[i].napi_tx.poll, tx_poll);
 		WRITE_ONCE(ess->rx_ring[i].napi_rx.poll, rx_poll);
@@ -784,8 +819,13 @@ static void ipqess_switch(struct ipqess *ess, const struct net_device_ops *ops,
 	WRITE_ONCE(ess->netdev->netdev_ops, ops);
 	synchronize_net();
 
-	for (i = 0; i < IPQESS_NETDEV_QUEUES; i++) {
+	for (i = 0; i < IPQESS_NETDEV_QUEUES; i++)
 		enable_work(&ess->rx_refill[i].refill_work);
+
+	if (!running)
+		return;
+
+	for (i = 0; i < IPQESS_NETDEV_QUEUES; i++) {
 		napi_enable(&ess->tx_ring[i].napi_tx);
 		napi_enable(&ess->rx_ring[i].napi_rx);
 	}
@@ -798,6 +838,40 @@ static void ipqess_switch(struct ipqess *ess, const struct net_device_ops *ops,
 		napi_schedule(&ess->rx_ring[i].napi_rx);
 	}
 	local_bh_enable();
+
+	for (i = 0; i < IPQESS_NETDEV_QUEUES; i++)
+		if (atomic_read(&ess->rx_ring[i].refill_count) > 0)
+			schedule_work(&ess->rx_refill[i].refill_work);
+}
+
+/* The refill work must not touch the NAPI of a closed device */
+static int ipqess_hotfix_stop(struct net_device *netdev)
+{
+	struct ipqess *ess = netdev_priv(netdev);
+	int i;
+
+	for (i = 0; i < IPQESS_NETDEV_QUEUES; i++)
+		disable_work_sync(&ess->rx_refill[i].refill_work);
+
+	return orig_ops->ndo_stop(netdev);
+}
+
+static int ipqess_hotfix_open(struct net_device *netdev)
+{
+	struct ipqess *ess = netdev_priv(netdev);
+	int i, ret;
+
+	ret = orig_ops->ndo_open(netdev);
+	if (ret)
+		return ret;
+
+	for (i = 0; i < IPQESS_NETDEV_QUEUES; i++) {
+		enable_work(&ess->rx_refill[i].refill_work);
+		if (atomic_read(&ess->rx_ring[i].refill_count) > 0)
+			schedule_work(&ess->rx_refill[i].refill_work);
+	}
+
+	return 0;
 }
 
 /* The struct layout is private to the driver, so check all we can first */
@@ -856,6 +930,8 @@ static int __init ipqess_hotfix_init(void)
 	orig_refill = ess->rx_refill[0].refill_work.func;
 	hotfix_ops = *orig_ops;
 	hotfix_ops.ndo_start_xmit = ipqess_xmit;
+	hotfix_ops.ndo_open = ipqess_hotfix_open;
+	hotfix_ops.ndo_stop = ipqess_hotfix_stop;
 
 	ipqess_switch(ess, &hotfix_ops, ipqess_tx_napi, ipqess_rx_napi, ipqess_refill_work);
 	pr_info("fixed functions are active\n");
