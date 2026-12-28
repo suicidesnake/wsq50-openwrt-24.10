@@ -1,8 +1,7 @@
 name: build-debug
 on:
-  push:
-    branches: ['debug-6.18']
-    paths: ['patches/**', 'kernel/**', 'files/**', 'config.seed', 'check-dtb.sh', '.github/workflows/build.yml']
+  # On hold: a kernel that does not boot can only be recovered with a serial cable
+  workflow_dispatch:
 permissions:
   contents: read
 concurrency:
