@@ -45,11 +45,11 @@ jobs:
         run: |
           k=$(echo build_dir/target-*/linux-ipq40xx_generic/linux-"$KERNEL_VERSION")
           ls -d "$k"
-          h=$(grep '=[ym]' "$k/.config" | LC_ALL=C sort | md5sum | cut -d' ' -f1)
-          s=$(cat "$k/.vermagic" 2>/dev/null || true)
-          echo "SDK config $h, .vermagic ${s:-absent}, official $KERNEL_HASH" | tee -a "$GITHUB_STEP_SUMMARY"
-          [ "$h" = "$KERNEL_HASH" ] || [ "$s" = "$KERNEL_HASH" ]
-          echo "KDIR=$PWD/$k" >> "$GITHUB_ENV"
+          # The hash is taken before the kernel expands its configuration, so it
+          # cannot be recomputed from .config. The SDK build stamps it here.
+          h=$(sed -n 's/^ *LINUX_VERMAGIC:=.*,\([0-9a-f]\{32\}\)).*/\1/p' include/kernel.mk)
+          echo "SDK $h, official $KERNEL_HASH" | tee -a "$GITHUB_STEP_SUMMARY"
+          [ "$h" = "$KERNEL_HASH" ]
       - name: Driver header
         run: |
           git clone -q --filter=blob:none --no-checkout https://github.com/openwrt/openwrt.git openwrt
