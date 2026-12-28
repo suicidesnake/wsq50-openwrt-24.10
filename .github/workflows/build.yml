@@ -1,47 +1,30 @@
-name: build
+name: build-debug
 on:
   push:
-    paths: ['patches/**', 'files/**', 'config.seed', 'check-dtb.sh', '.github/workflows/build.yml']
-  workflow_dispatch:
+    branches: ['debug-6.18']
+    paths: ['patches/**', 'kernel/**', 'files/**', 'config.seed', 'check-dtb.sh', '.github/workflows/build.yml']
 permissions:
   contents: read
 concurrency:
-  group: build
+  group: build-debug
   cancel-in-progress: true
 defaults:
   run:
     shell: bash
 env:
-  OPENWRT_TAG: v24.10.8
+  # Same commit as the image that crashes, so only the debug options differ
+  OPENWRT_REV: b1a5dd519a
 jobs:
-  devicetree:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@v4
-        with: {path: repo}
-      - name: Compile and check the device tree
-        run: |
-          sudo apt-get update -qq && sudo apt-get install -y -qq device-tree-compiler
-          git clone -q --depth 1 -b "$OPENWRT_TAG" https://github.com/openwrt/openwrt.git openwrt
-          for p in repo/patches/*.patch; do git -C openwrt apply "../$p"; done
-          v=6.6$(sed -n 's/^LINUX_VERSION-6.6 = //p' openwrt/include/kernel-6.6 2>/dev/null || sed -n 's/^LINUX_VERSION-6.6 = //p' openwrt/target/linux/generic/kernel-6.6)
-          echo "kernel $v"
-          curl -sfL "https://cdn.kernel.org/pub/linux/kernel/v6.x/linux-$v.tar.xz" | tar xJ --wildcards "linux-$v/arch/arm/boot/dts/qcom/*" "linux-$v/include/dt-bindings/*" "linux-$v/include/uapi/linux/input-event-codes.h"
-          cp -r openwrt/target/linux/generic/files/include "linux-$v/" 2>/dev/null || true
-          cp -r openwrt/target/linux/ipq40xx/files-6.6/. "linux-$v/"
-          cp -r openwrt/target/linux/ipq40xx/files/. "linux-$v/" 2>/dev/null || true
-          cd "linux-$v" && git init -q
-          for p in ../openwrt/target/linux/ipq40xx/patches-6.6/*.patch; do
-            git apply --include='arch/arm/boot/dts/qcom/qcom-ipq4019*' --include='include/dt-bindings/*' "$p"
-          done
-          cd ..
-          cpp -nostdinc -undef -D__DTS__ -x assembler-with-cpp -I "linux-$v/include" -I "linux-$v/arch/arm/boot/dts/qcom" "linux-$v/arch/arm/boot/dts/qcom/qcom-ipq4019-wsq50.dts" -o wsq50.pre
-          dtc -@ -I dts -O dtb -o wsq50.dtb wsq50.pre
-          sh repo/check-dtb.sh wsq50.dtb
   build:
     runs-on: ubuntu-24.04
     timeout-minutes: 350
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {name: core, kernel: 'core'}
+          - {name: extra, kernel: 'core extra'}
+          - {name: extra-small, kernel: 'core extra small'}
     steps:
       - uses: actions/checkout@v4
         with: {path: repo}
@@ -49,17 +32,25 @@ jobs:
         run: |
           sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
           sudo apt-get update -qq
-          sudo apt-get install -y -qq build-essential clang flex bison g++ gawk gcc-multilib g++-multilib gettext git libncurses-dev libssl-dev python3-setuptools rsync swig unzip zlib1g-dev file wget zstd libelf-dev device-tree-compiler
-          df -h / ; nproc ; free -g
+          sudo apt-get install -y -qq build-essential clang flex bison g++ gawk gcc-multilib g++-multilib gettext git libncurses-dev libssl-dev python3-setuptools rsync swig unzip zlib1g-dev file wget zstd device-tree-compiler
       - name: Get OpenWrt source
-        run: git clone --depth 1 -b "$OPENWRT_TAG" https://github.com/openwrt/openwrt.git openwrt
-      - name: Apply patches
+        run: |
+          git clone -q --filter=blob:none --no-checkout https://github.com/openwrt/openwrt.git openwrt
+          git -C openwrt checkout -q "$OPENWRT_REV"
+          cd openwrt && ./scripts/getver.sh
+      - name: Apply changes
         working-directory: openwrt
         run: |
-          for p in ../repo/patches/*.patch; do echo "$p"; git apply --verbose "$p"; done
+          for p in ../repo/patches/*.patch; do git apply --verbose "$p"; done
+          cfg=target/linux/ipq40xx/config-6.18
+          for k in ${{ matrix.kernel }}; do
+            # Drop older values first: a symbol may appear only once
+            for s in $(grep -oE 'CONFIG_[A-Z0-9_]+' "../repo/kernel/$k.config"); do sed -i -E "/^(# )?$s(=| is not set)/d" "$cfg"; done
+            cat "../repo/kernel/$k.config" >> "$cfg"
+          done
           cp -r ../repo/files .
           chmod +x files/etc/uci-defaults/*
-          git status --short
+          git diff --stat
       - name: Feeds and configuration
         working-directory: openwrt
         run: |
@@ -69,31 +60,50 @@ jobs:
           make defconfig
           missing=0
           for s in $(grep -oE '^CONFIG_[^=]+=y' ../repo/config.seed); do grep -qxF "$s" .config || { echo "MISSING $s"; missing=1; }; done
-          for s in ipq-wifi-zyxel_wsq50 ath10k-firmware-qca4019-ct-full-htt ath10k-firmware-qca9984-ct-full-htt mkf2fs kmod-fs-f2fs; do grep -qx "CONFIG_PACKAGE_$s=y" .config || { echo "MISSING $s"; missing=1; }; done
+          for s in ipq-wifi-zyxel_wsq50 ath10k-firmware-qca4019-ct-full-htt ath10k-firmware-qca9984-ct-full-htt e2fsprogs kmod-fs-ext4; do grep -qx "CONFIG_PACKAGE_$s=y" .config || { echo "MISSING $s"; missing=1; }; done
           exit $missing
-      - uses: actions/cache@v4
-        with:
-          path: openwrt/dl
-          key: dl-${{ env.OPENWRT_TAG }}
       - name: Download sources
         working-directory: openwrt
         run: make download -j8 || make download -j1 V=s
+      - name: Toolchain
+        working-directory: openwrt
+        run: make -j$(($(nproc)+1)) tools/install toolchain/install || make -j1 V=s tools/install toolchain/install 2>&1 | tail -n 300
+      - name: Settle new kernel options
+        working-directory: openwrt
+        run: |
+          # New options may ask for a value; take the default instead of stopping
+          (yes '' || true) | make kernel_oldconfig CONFIG_TARGET=target
+          for k in ${{ matrix.kernel }}; do cat "../repo/kernel/$k.config"; done | grep '=y' | while read -r s; do
+            grep -qxF "$s" target/linux/ipq40xx/config-6.18 target/linux/generic/config-6.18 || echo "::warning::not kept: $s"
+          done
+          git diff target/linux/ipq40xx/config-6.18
       - name: Build
         working-directory: openwrt
         run: make -j$(($(nproc)+1)) || make -j1 V=s 2>&1 | tail -n 400
       - name: Check output
-        working-directory: openwrt/bin/targets/ipq40xx/generic
+        working-directory: openwrt
         run: |
+          d=$(ls -d build_dir/target-*/linux-ipq40xx_generic | head -1)
+          for s in $(for k in ${{ matrix.kernel }}; do grep '=y' "../repo/kernel/$k.config"; done) CONFIG_SLUB_DEBUG=y; do
+            grep -qxF "$s" "$d"/linux-6.18*/.config && echo "on  $s" || { echo "OFF $s"; bad=1; }
+          done
+          k=$(stat -c %s "$d"/zyxel_wsq50-kernel.bin); echo "kernel $k of 4194304, left $((4194304-k))" | tee -a "$GITHUB_STEP_SUMMARY"
+          sh ../repo/check-dtb.sh "$(ls "$d"/image-*wsq50.dtb | head -1)"
+          grep -A8 'ramoops@' wsq50.decompiled.dts
+          cd bin/targets/ipq40xx/generic
           ls -l
           test -s *zyxel_wsq50-squashfs-sysupgrade.bin
+          tar -tvf *zyxel_wsq50-squashfs-sysupgrade.bin
           sha256sum *wsq50*
-          cd "$GITHUB_WORKSPACE" && sh repo/check-dtb.sh "$(find openwrt/build_dir/target-*/linux-ipq40xx_generic -maxdepth 1 -name 'image-*wsq50.dtb' | head -1)"
+          [ -z "$bad" ]
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: wsq50-24.10.8
+          name: wsq50-6.18-debug-${{ matrix.name }}
           path: |
             openwrt/bin/targets/ipq40xx/generic/*wsq50*
             openwrt/bin/targets/ipq40xx/generic/*.manifest
             openwrt/bin/targets/ipq40xx/generic/*.buildinfo
-            openwrt/bin/targets/ipq40xx/generic/sha256sums
+            openwrt/bin/targets/ipq40xx/generic/kernel-debug.tar.zst
+            openwrt/build_dir/target-*/linux-ipq40xx_generic/linux-6.18*/System.map
+            openwrt/build_dir/target-*/linux-ipq40xx_generic/linux-6.18*/.config

@@ -1,19 +1,12 @@
-# OpenWrt 24.10.8 for the Zyxel WSQ50 (Multy X)
+# Zyxel Multy X (WSQ50) crash-hunting image
 
-**Experimental. Not tested on hardware yet. Use at your own risk.**
+OpenWrt main at `b1a5dd519a` (Linux 6.18) for the Zyxel WSQ50, with nothing changed except what is needed to record
+why ipq40xx devices reboot silently (openwrt/openwrt#22793, openwrt/openwrt#27032).
 
-An unofficial build of OpenWrt 24.10.8 (kernel 6.6) with WSQ50 support added.
+- `patches/`: reserves 1 MiB of RAM so the last kernel messages survive a crash, and turns on allocation tracking at boot.
+- `kernel/core.config`: the options every variant has.
+- `kernel/extra.config`: more checks, if the kernel still fits the 4 MiB partition.
+- `kernel/small.config`: builds the kernel for size to make room.
 
-Why: other IPQ4019 devices are reported to reboot at random on 25.12.x but not on 24.10
-([#22793](https://github.com/openwrt/openwrt/issues/22793), [#27032](https://github.com/openwrt/openwrt/issues/27032)).
-
-- `patches/0001`: WSQ50 support by Jason Gaunt, from [openwrt PR #14028](https://github.com/openwrt/openwrt/pull/14028), unchanged.
-- `patches/0002`: switches to the device description and upgrade script from the
-  [WSQ50 support merged upstream](https://github.com/openwrt/openwrt/commit/2f3c6d41d48349e6519d2ac4762296c0ff3ba996),
-  adapted to kernel 6.6. Settings live in the large eMMC partition, which the device tree names `rootfs_data`,
-  so upgrades from current snapshots can carry settings over (the 5 GHz backhaul radio path must be changed, see below).
-- `files/`: with no saved settings, the unit acts as a plain access point (DHCP client, no DHCP server).
-
-Images are built by GitHub Actions; see the artifacts of the latest run. OpenWrt is licensed under GPL-2.0.
-
-Settings from a kernel 6.18 snapshot: change `soc/40000000.pcie/` to `soc/40000000.pci/` in `/etc/config/wireless`.
+After a crash the log is in `/sys/fs/pstore`. Addresses are resolved with `kernel-debug.tar.zst` from the same build.
+This is a test image. It contains no fix.
