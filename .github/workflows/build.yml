@@ -92,7 +92,8 @@ jobs:
           for s in $(for k in ${{ matrix.kernel }}; do grep -hs '=y' "../repo/kernel/$k.config" "../repo/kernel/$k.seed" | sed 's/^CONFIG_KERNEL_/CONFIG_/'; done) CONFIG_SLUB_DEBUG=y CONFIG_PSTORE_CONSOLE=y; do
             grep -qxF "$s" "$d"/linux-6.18*/.config && echo "on  $s" || { echo "OFF $s"; bad=1; }
           done
-          k=$(stat -c %s "$d"/zyxel_wsq50-kernel.bin); echo "kernel $k of 4194304, left $((4194304-k))" | tee -a "$GITHUB_STEP_SUMMARY"
+          k=$(tar -xOf bin/targets/ipq40xx/generic/*wsq50-squashfs-sysupgrade.bin sysupgrade-zyxel_wsq50/kernel | wc -c); [ "$k" -gt 0 ] && [ "$k" -le 4194304 ] || bad=1
+          echo "kernel $k of 4194304, left $((4194304-k))" | tee -a "$GITHUB_STEP_SUMMARY"
           sh ../repo/check-dtb.sh "$(ls "$d"/image-*wsq50.dtb | head -1)"
           grep -A8 'ramoops@' wsq50.decompiled.dts
           cd bin/targets/ipq40xx/generic
