@@ -5,7 +5,7 @@
  	chosen {
  		stdout-path = "serial0:115200n8";
 -		bootargs-append = " fstools_overlay_fstype=ext4";
-+		bootargs-append = " fstools_overlay_fstype=ext4 page_owner=on slub_debug=FZPU,task_struct,skbuff_head_cache,skbuff_fclone_cache,skbuff_small_head,kmalloc-512,kmalloc-1k,kmalloc-2k";
++		bootargs-append = " fstools_overlay_fstype=ext4 page_owner=on slub_debug=FZPU,task_struct,skbuff_*,kmalloc-1*,kmalloc-2*,kmalloc-5*";
 +	};
 +
 +	reserved-memory {

@@ -44,6 +44,7 @@ jobs:
           for p in ../repo/patches/*.patch; do git apply --verbose "$p"; done
           cfg=target/linux/ipq40xx/config-6.18
           for k in ${{ matrix.kernel }}; do
+            [ -f "../repo/kernel/$k.config" ] || continue
             # Drop older values first: a symbol may appear only once
             for s in $(grep -oE 'CONFIG_[A-Z0-9_]+' "../repo/kernel/$k.config"); do sed -i -E "/^(# )?$s(=| is not set)/d" "$cfg"; done
             cat "../repo/kernel/$k.config" >> "$cfg"
@@ -56,10 +57,13 @@ jobs:
         run: |
           ./scripts/feeds update -a >/dev/null
           ./scripts/feeds install -a >/dev/null
-          cp ../repo/config.seed .config
+          # Options that also exist as CONFIG_KERNEL_* must be set here: .config overrides the target's kernel config
+          cp ../repo/config.seed seed
+          for k in ${{ matrix.kernel }}; do [ ! -f "../repo/kernel/$k.seed" ] || cat "../repo/kernel/$k.seed" >> seed; done
+          cp seed .config
           make defconfig
           missing=0
-          for s in $(grep -oE '^CONFIG_[^=]+=y' ../repo/config.seed); do grep -qxF "$s" .config || { echo "MISSING $s"; missing=1; }; done
+          for s in $(grep -oE '^CONFIG_[^=]+=y' seed) CONFIG_KERNEL_DEBUG_KERNEL=y; do grep -qxF "$s" .config || { echo "MISSING $s"; missing=1; }; done
           for s in ipq-wifi-zyxel_wsq50 ath10k-firmware-qca4019-ct-full-htt ath10k-firmware-qca9984-ct-full-htt e2fsprogs kmod-fs-ext4; do grep -qx "CONFIG_PACKAGE_$s=y" .config || { echo "MISSING $s"; missing=1; }; done
           exit $missing
       - name: Download sources
@@ -73,7 +77,7 @@ jobs:
         run: |
           # New options may ask for a value; take the default instead of stopping
           (yes '' || true) | make kernel_oldconfig CONFIG_TARGET=target
-          for k in ${{ matrix.kernel }}; do cat "../repo/kernel/$k.config"; done | grep '=y' | while read -r s; do
+          for k in ${{ matrix.kernel }}; do cat "../repo/kernel/$k.config" 2>/dev/null || true; done | grep '=y' | while read -r s; do
             grep -qxF "$s" target/linux/ipq40xx/config-6.18 target/linux/generic/config-6.18 || echo "::warning::not kept: $s"
           done
           git diff target/linux/ipq40xx/config-6.18
@@ -84,7 +88,8 @@ jobs:
         working-directory: openwrt
         run: |
           d=$(ls -d build_dir/target-*/linux-ipq40xx_generic | head -1)
-          for s in $(for k in ${{ matrix.kernel }}; do grep '=y' "../repo/kernel/$k.config"; done) CONFIG_SLUB_DEBUG=y; do
+          bad=
+          for s in $(for k in ${{ matrix.kernel }}; do grep -hs '=y' "../repo/kernel/$k.config" "../repo/kernel/$k.seed" | sed 's/^CONFIG_KERNEL_/CONFIG_/'; done) CONFIG_SLUB_DEBUG=y CONFIG_PSTORE_CONSOLE=y; do
             grep -qxF "$s" "$d"/linux-6.18*/.config && echo "on  $s" || { echo "OFF $s"; bad=1; }
           done
           k=$(stat -c %s "$d"/zyxel_wsq50-kernel.bin); echo "kernel $k of 4194304, left $((4194304-k))" | tee -a "$GITHUB_STEP_SUMMARY"
