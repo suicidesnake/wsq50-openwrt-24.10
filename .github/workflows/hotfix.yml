@@ -71,10 +71,10 @@ jobs:
           sed -i '/CONFIG_AUTOREMOVE/d' .config 2>/dev/null || true
           echo '# CONFIG_AUTOREMOVE is not set' >> .config
           make defconfig
-          ! grep -x 'CONFIG_AUTOREMOVE=y' .config
+          if grep -x 'CONFIG_AUTOREMOVE=y' .config; then exit 1; fi
           make package/ipqess-hotfix/compile V=s 2>&1 | tee module.log | tail -n 80
           # OpenWrt strips MODULE_DESCRIPTION() from every module
-          ! grep -E '^WARNING: modpost|^ERROR: modpost|ipqess.*warning:|undefined!' module.log | grep -v 'missing MODULE_DESCRIPTION()'
+          if grep -E '^(WARNING|ERROR): modpost|ipqess.*warning:|undefined!' module.log | grep -v 'missing MODULE_DESCRIPTION()'; then exit 1; fi
           mkdir ../out
           cp build_dir/target-*/linux-ipq40xx_generic/ipqess-hotfix*/ipqess-hotfix.ko ../out/
           strings ../out/ipqess-hotfix.ko | grep -E '^(vermagic|depends|name)='
