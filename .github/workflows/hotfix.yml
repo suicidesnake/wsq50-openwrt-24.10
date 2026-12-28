@@ -67,9 +67,14 @@ jobs:
         working-directory: sdk
         run: |
           cp -r ../repo/hotfix/ipqess-hotfix package/
+          # The SDK deletes the build directory of a package by default
+          sed -i '/CONFIG_AUTOREMOVE/d' .config 2>/dev/null || true
+          echo '# CONFIG_AUTOREMOVE is not set' >> .config
           make defconfig
+          ! grep -x 'CONFIG_AUTOREMOVE=y' .config
           make package/ipqess-hotfix/compile V=s 2>&1 | tee module.log | tail -n 80
-          ! grep -E 'warning:|undefined!' module.log
+          # OpenWrt strips MODULE_DESCRIPTION() from every module
+          ! grep -E '^WARNING: modpost|^ERROR: modpost|ipqess.*warning:|undefined!' module.log | grep -v 'missing MODULE_DESCRIPTION()'
           mkdir ../out
           cp build_dir/target-*/linux-ipq40xx_generic/ipqess-hotfix*/ipqess-hotfix.ko ../out/
           strings ../out/ipqess-hotfix.ko | grep -E '^(vermagic|depends|name)='
