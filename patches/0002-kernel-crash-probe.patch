@@ -1,0 +1,239 @@
+--- /dev/null
++++ b/target/linux/ipq40xx/patches-6.18/998-mm-crash-probe.patch
+@@ -0,0 +1,236 @@
++From: WSQ50 build <noreply@example.com>
++Subject: [PATCH] mm: print register targets and recent frees when the kernel dies
++
++Debug aid for silent reboots. It changes no object size and no allocator path.
++---
++diff --git a/mm/Makefile b/mm/Makefile
++index 21abb33..e37a151 100644
++--- a/mm/Makefile
+++++ b/mm/Makefile
++@@ -69,7 +69,7 @@ obj-y += page_frag_cache.o
++ obj-y += init-mm.o
++ obj-y += memblock.o
++ obj-y += $(memory-hotplug-y)
++-obj-y += slub.o
+++obj-y += slub.o crash_probe.o
++ 
++ ifdef CONFIG_MMU
++ 	obj-$(CONFIG_ADVISE_SYSCALLS)	+= madvise.o
++diff --git a/mm/crash_probe.c b/mm/crash_probe.c
++new file mode 100644
++index 0000000..b5de8bd
++--- /dev/null
+++++ b/mm/crash_probe.c
++@@ -0,0 +1,187 @@
+++// SPDX-License-Identifier: GPL-2.0
+++/*
+++ * Debug aid: when the kernel dies, print the cache line behind every register
+++ * (cached copy and memory copy) and whether that object was freed recently.
+++ */
+++#include <linux/kernel.h>
+++#include <linux/printk.h>
+++#include <linux/jiffies.h>
+++#include <linux/percpu.h>
+++#include <linux/cpumask.h>
+++#include <linux/smp.h>
+++
+++#include "slab.h"
+++
+++#define PROBE_FREES 1024
+++
+++struct probe_free {
+++	unsigned long ptr;
+++	unsigned long caller;
+++	unsigned long when;
+++	unsigned int size;
+++};
+++
+++static DEFINE_PER_CPU(struct probe_free[PROBE_FREES], probe_frees);
+++static DEFINE_PER_CPU(unsigned int, probe_next);
+++
+++void notrace crash_probe_note_free(unsigned long ptr, unsigned int size,
+++				   unsigned long caller)
+++{
+++	struct probe_free *e;
+++	unsigned int n;
+++	unsigned int idx;
+++
+++	n = this_cpu_inc_return(probe_next);
+++	idx = (n - 1) % PROBE_FREES;
+++
+++	e = raw_cpu_ptr(probe_frees);
+++	e[idx].ptr = ptr;
+++	e[idx].caller = caller;
+++	e[idx].when = jiffies;
+++	e[idx].size = size;
+++}
+++
+++static void probe_find_free(unsigned long addr)
+++{
+++	unsigned int cpu, i, count, limit, printed, idx;
+++	struct probe_free *e;
+++
+++	for_each_possible_cpu(cpu) {
+++		count = per_cpu(probe_next, cpu);
+++		/* Scan one lap at most, or old entries would print twice */
+++		limit = count < PROBE_FREES ? count : PROBE_FREES;
+++		printed = 0;
+++		e = per_cpu_ptr(probe_frees, cpu);
+++
+++		for (i = 0; i < limit && printed < 2; i++) {
+++			unsigned long ptr, caller, when;
+++			unsigned int size;
+++
+++			idx = (count - 1 - i) % PROBE_FREES;
+++			ptr = e[idx].ptr;
+++			caller = e[idx].caller;
+++			when = e[idx].when;
+++			size = e[idx].size;
+++
+++			if (!(addr >= ptr && addr - ptr < size))
+++				continue;
+++
+++			pr_emerg("probe: %08lx freed cpu%d ptr=%08lx size=%u age=%lums by %pS\n",
+++				 addr, cpu, ptr, size,
+++				 (unsigned long)jiffies_to_msecs(jiffies - when),
+++				 (void *)caller);
+++			printed++;
+++		}
+++	}
+++}
+++
+++#include <linux/atomic.h>
+++#include <linux/cacheflush.h>
+++#include <linux/init.h>
+++#include <linux/kdebug.h>
+++#include <linux/mm.h>
+++#include <linux/notifier.h>
+++#include <linux/ptrace.h>
+++#include <linux/string.h>
+++#include <linux/uaccess.h>
+++
+++static void probe_line(int reg, unsigned long val)
+++{
+++	unsigned long line;
+++	u32 a[16], b[16], c[16];
+++	const char *state;
+++	int r;
+++
+++	if (!virt_addr_valid((void *)val))
+++		return;
+++
+++	line = val & ~63UL;
+++
+++	r = copy_from_kernel_nofault(a, (void *)line, 64);
+++	if (r) {
+++		pr_emerg("probe: r%d=%08lx unreadable\n", reg, val);
+++		return;
+++	}
+++
+++	r = copy_from_kernel_nofault(b, (void *)line, 64);
+++	if (r) {
+++		pr_emerg("probe: r%d=%08lx unreadable\n", reg, val);
+++		return;
+++	}
+++
+++	/* Write back, then drop the line, so that c comes from memory */
+++	__cpuc_flush_dcache_area((void *)line, 64);
+++
+++	r = copy_from_kernel_nofault(c, (void *)line, 64);
+++	if (r) {
+++		pr_emerg("probe: r%d=%08lx unreadable\n", reg, val);
+++		return;
+++	}
+++
+++	if (memcmp(a, b, 64))
+++		state = "CHANGING";
+++	else if (memcmp(b, c, 64))
+++		state = "CACHE-ONLY";
+++	else
+++		state = "SAME";
+++
+++	pr_emerg("probe: r%d=%08lx line=%08lx %s\n", reg, val, line, state);
+++	print_hex_dump(KERN_EMERG, "probe:  ", DUMP_PREFIX_OFFSET, 16, 4, b, 64, false);
+++	if (!strcmp(state, "CACHE-ONLY"))
+++		print_hex_dump(KERN_EMERG, "probe:  ", DUMP_PREFIX_OFFSET, 16, 4, c, 64, false);
+++
+++	probe_find_free(val);
+++}
+++
+++static int probe_die(struct notifier_block *nb, unsigned long action, void *data)
+++{
+++	struct die_args *args = data;
+++	struct pt_regs *regs;
+++	unsigned long seen[15];
+++	static atomic_t done = ATOMIC_INIT(0);
+++	int dup, i, j;
+++
+++	if (action != DIE_OOPS || !args)
+++		return NOTIFY_DONE;
+++
+++	regs = args->regs;
+++	if (!regs || user_mode(regs))
+++		return NOTIFY_DONE;
+++
+++	if (atomic_xchg(&done, 1))
+++		return NOTIFY_DONE;
+++
+++	for (i = 0; i < 15; i++) {
+++		if (i == 13) {		/* sp, already dumped by __die() */
+++			seen[i] = 0;
+++			continue;
+++		}
+++
+++		seen[i] = regs->uregs[i] & ~63UL;
+++
+++		dup = 0;
+++		for (j = 0; j < i; j++)
+++			if (j != 13 && seen[j] == seen[i]) {
+++				dup = 1;
+++				break;
+++			}
+++
+++		if (dup)
+++			probe_find_free(regs->uregs[i]);
+++		else
+++			probe_line(i, regs->uregs[i]);
+++	}
+++
+++	return NOTIFY_DONE;
+++}
+++
+++static struct notifier_block probe_die_nb = {
+++	.notifier_call = probe_die,
+++};
+++
+++static int __init probe_die_init(void)
+++{
+++	return register_die_notifier(&probe_die_nb);
+++}
+++
+++early_initcall(probe_die_init);
++diff --git a/mm/slab.h b/mm/slab.h
++index 0b49960..402fd17 100644
++--- a/mm/slab.h
+++++ b/mm/slab.h
++@@ -703,4 +703,7 @@ static inline bool slub_debug_orig_size(struct kmem_cache *s)
++ void skip_orig_size_check(struct kmem_cache *s, const void *object);
++ #endif
++ 
+++void crash_probe_note_free(unsigned long ptr, unsigned int size,
+++			   unsigned long caller);
+++
++ #endif /* MM_SLAB_H */
++diff --git a/mm/slub.c b/mm/slub.c
++index 6cf4be5..f0abc7a 100644
++--- a/mm/slub.c
+++++ b/mm/slub.c
++@@ -2493,6 +2493,8 @@ bool slab_free_hook(struct kmem_cache *s, void *x, bool init,
++ 	if (kfence_free(x))
++ 		return false;
++ 
+++	crash_probe_note_free((unsigned long)x, s->object_size, _RET_IP_);
+++
++ 	/*
++ 	 * Give KASAN a chance to notice an invalid free operation before we
++ 	 * modify the object.
