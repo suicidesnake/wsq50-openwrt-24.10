@@ -19,7 +19,7 @@ env:
   SDK_VERSION: 6.18.71
   KERNEL_HASH: d97bfc1ddc72d761695472a4fffbfc24
   SDK_URL: https://downloads.openwrt.org/snapshots/targets/ipq40xx/generic/openwrt-sdk-ipq40xx-generic_gcc-15.3.0_musl_eabi.Linux-x86_64.tar.zst
-  SDK_SHA256: 1ce85b6b4763bb154b0e9d17c234b48b9e68849e9b2060dd222ab1678518fdbe
+  SDK_SHA256: aaee34d9c556ab993528892761af2b1645b2b72f0f084d33be63ba47a217762e
 jobs:
   module:
     runs-on: ubuntu-24.04
