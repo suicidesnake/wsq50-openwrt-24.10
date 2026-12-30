@@ -145,7 +145,7 @@ static size_t found_format(char *out, size_t size)
 		"== log 1 (first dump) ==\n",
 		"== log 2 (last dump) ==\n"
 	};
-	size_t n = 0, room, c, m;
+	size_t n = 0, room, c;
 	int i, part;
 
 	if (found_id == 0)
