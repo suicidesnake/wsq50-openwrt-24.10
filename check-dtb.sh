@@ -15,6 +15,6 @@ for g, w in zip(got, want):
     print('ok ' if g == w else 'BAD', g, w)
 assert got[:9] == want[:9] and got[9][:2] == want[9][:2], 'partition table mismatch'
 assert 'fstools_ignore_partname' not in t
-assert t.count('qcom,ath10k-calibration-variant = "Zyxel-WSQ50"') == 3
+assert t.count('qcom,calibration-variant = "Zyxel-WSQ50"') == 3
 print('device tree ok, last partition sectors:', got[9][2])
 P
