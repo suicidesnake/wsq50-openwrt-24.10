@@ -1,0 +1,35 @@
+ath10k-ct: keep the block-ack reset work off a station that goes away
+
+ath10k_sta_state() cancels ba_reset_wk before it deletes the peer and
+unrefs the txqs. The frames that the firmware then fails still reach
+ath10k_mac_ba_watch(), which can queue the work again. mac80211 frees the
+station right after, so the work runs on, and writes to, freed memory.
+
+Disable the work instead of only cancelling it. INIT_WORK() turns it on
+again for a new station. Also wait for the tx completions that already
+took the txq before it was unref'd.
+
+--- a/ath10k-7.4/mac.c
++++ b/ath10k-7.4/mac.c
+@@ -8591,7 +8591,10 @@
+ 	     new_state == IEEE80211_STA_NOTEXIST)) {
+ 		cancel_work_sync(&arsta->update_wk);
+ 		cancel_work_sync(&arsta->tid_config_wk);
+-		cancel_work_sync(&arsta->ba_reset_wk);
++		/* Failing tx completions can come in until the txqs are unref'd
++		 * below, and would queue it again: keep it off for good.
++		 */
++		disable_work_sync(&arsta->ba_reset_wk);
+ 	}
+ 
+ 	mutex_lock(&ar->conf_mutex);
+@@ -8750,6 +8753,9 @@
+ 
+ 		for (i = 0; i < ARRAY_SIZE(sta->txq); i++)
+ 			ath10k_mac_txq_unref(ar, sta->txq[i]);
++
++		/* Wait for completions that took the txq before the unref */
++		synchronize_net();
+ 
+ 		if (!sta->tdls)
+ 			goto exit;
