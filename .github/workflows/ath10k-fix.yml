@@ -35,7 +35,12 @@ jobs:
           sudo apt-get install -y -qq build-essential flex bison gawk gettext git libncurses-dev libssl-dev libelf-dev python3-setuptools rsync swig unzip zlib1g-dev file wget zstd patchutils xz-utils
       - name: Official SDK
         run: |
-          curl -fsSL --retry 3 -o sdk.tar.zst "$SDK_URL"
+          # The server drops long transfers: go on from where it stopped
+          for i in $(seq 1 40); do
+            curl -fsSL --http1.1 --speed-limit 20000 --speed-time 30 -C - -o sdk.tar.zst "$SDK_URL" && break
+            echo "try $i: $(stat -c %s sdk.tar.zst 2>/dev/null) bytes"
+            sleep 3
+          done
           echo "$SDK_SHA256  sdk.tar.zst" | sha256sum -c
           mkdir sdk
           tar --zstd -xf sdk.tar.zst -C sdk --strip-components=1
