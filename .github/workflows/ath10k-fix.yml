@@ -112,26 +112,39 @@ jobs:
       - name: Driver, unchanged and fixed
         working-directory: sdk
         run: |
+          src=feeds/base/package/kernel/ath10k-ct
+          [ -d $src/patches ]
           mkdir ../out
           for n in unchanged fixed; do
-            if [ $n = fixed ]; then cp ../repo/ath10k-fix/*.patch feeds/base/kernel/ath10k-ct/patches/; fi
-            make package/feeds/base/ath10k-ct/clean
-            make package/feeds/base/ath10k-ct/compile V=s > $n.log 2>&1 || { tail -n 80 $n.log; exit 1; }
-            if grep -E 'undefined!|FAILED' $n.log; then exit 1; fi
-            k=$(find build_dir/target-*/linux-ipq40xx_generic/ath10k-ct*/ipkg-* build_dir/target-*/linux-ipq40xx_generic/ath10k-ct*/.pkgdir -name ath10k_core.ko 2>/dev/null | head -n 1)
-            [ -n "$k" ]
             mkdir ../out/$n
-            cp "$(dirname "$k")"/ath10k_*.ko ../out/$n/
+            if [ $n = fixed ]; then cp -v ../repo/ath10k-fix/*.patch $src/patches/; fi
+            make package/feeds/base/ath10k-ct/clean
+            make package/feeds/base/ath10k-ct/compile V=s > ../out/$n/build.log 2>&1 || { tail -n 80 ../out/$n/build.log; exit 1; }
+            if grep -E 'undefined!|FAILED' ../out/$n/build.log; then exit 1; fi
+            # The firmware has the regular variant, not smallbuffers. Take the
+            # stripped files that go into the package.
+            find build_dir -path '*/ath10k-ct-regular/*' -name 'ath10k_*.ko' -size +0 -printf '%s %p\n' | tee ../out/$n/files.txt
+            find build_dir -path '*/ath10k-ct-regular/*/ipkg-*/kmod-ath10k-ct/lib/modules/*' -name 'ath10k_*.ko' -exec cp -v {} ../out/$n/ \;
+            if [ ! -s ../out/$n/ath10k_core.ko ]; then
+              echo 'not stripped'
+              find build_dir -path '*/ath10k-ct-regular/*/ath10k-7.4/*' -name 'ath10k_*.ko' -exec cp -v {} ../out/$n/ \;
+            fi
+            [ -s ../out/$n/ath10k_core.ko ]
           done
-          for f in ../out/*/ath10k_core.ko; do
-            strings $f | grep -E '^(vermagic|depends)='
-            strings $f | grep -q "^vermagic=$TARGET_VERSION "
+      - name: Checks
+        run: |
+          for n in unchanged fixed; do
+            strings out/$n/ath10k_core.ko > $n.str
+            readelf -sW out/$n/ath10k_core.ko > $n.sym
+            grep -E '^(vermagic|depends)=' $n.str
+            grep -q "^vermagic=$TARGET_VERSION " $n.str
           done
           # Only the fixed one may use disable_work_sync()
-          readelf -sW ../out/fixed/ath10k_core.ko | grep -w disable_work_sync
-          if readelf -sW ../out/unchanged/ath10k_core.ko | grep -w disable_work_sync; then exit 1; fi
-          sha256sum ../out/*/*
+          grep -w disable_work_sync fixed.sym
+          if grep -w disable_work_sync unchanged.sym; then exit 1; fi
+          sha256sum out/*/*.ko
       - uses: actions/upload-artifact@v4
+        if: always()
         with:
           name: ath10k-fix
           path: out/
