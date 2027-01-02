@@ -1,0 +1,305 @@
+ath10k-ct: cut per-frame work on the receive path
+
+With a fast sender the whole receive path runs on the one CPU that serves
+the interrupt, and that CPU is the limit. Drop some of the work per frame:
+
+- mac80211 gets no station from ath10k and looks it up for each frame.
+  Look it up once per burst, and pass it on.
+- The stack dissects each frame and runs siphash over it to pick an
+  ethernet queue. Set a jhash over the IPv4 addresses and the ports
+  instead. Fragments, A-MSDUs that are still packed and everything that
+  is not TCP or UDP are left to the stack.
+- rx_msdus_q is locked twice per frame. Move whole bursts.
+
+Duplicate detection, reordering and the CCMP replay check stay in
+mac80211. The first two parts can be switched off at run time with the
+rx_fast module parameter.
+
+--- a/ath10k-7.4/htt_rx.c
++++ b/ath10k-7.4/htt_rx.c
+@@ -16,9 +16,17 @@
+ #include "trace.h"
+ #include "mac.h"
+ 
++#include <linux/in.h>
++#include <linux/jhash.h>
+ #include <linux/log2.h>
++#include <linux/module.h>
++#include <linux/random.h>
++#include <linux/unaligned.h>
++#include <net/ip.h>
+ #include <linux/bitfield.h>
+ 
++static u32 ath10k_rx_hash_seed __read_mostly;
++
+ /* when under memory pressure rx ring refill may fail and needs a retry */
+ #define HTT_RX_RING_REFILL_RETRY_MS 50
+ 
+@@ -859,6 +867,8 @@
+ 	hash_init(htt->rx_ring.skb_table);
+ 
+ 	skb_queue_head_init(&htt->rx_msdus_q);
++	if (!ath10k_rx_hash_seed)
++		ath10k_rx_hash_seed = get_random_u32();
+ 	skb_queue_head_init(&htt->rx_in_ord_compl_q);
+ 	skb_queue_head_init(&htt->tx_fetch_ind_q);
+ 	atomic_set(&htt->num_mpdus_ready, 0);
+@@ -1451,7 +1461,122 @@
+ 	return out;
+ }
+ 
+-static void ath10k_htt_rx_h_queue_msdu(struct ath10k *ar,
++static bool ath10k_rx_fast = true;
++module_param_named(rx_fast, ath10k_rx_fast, bool, 0644);
++MODULE_PARM_DESC(rx_fast, "Look up the station once per burst and set the flow hash of received frames");
++
++/* Station of the previous frame, valid within one RCU section only. */
++struct ath10k_rx_sta_cache {
++	struct ieee80211_sta *sta;
++	u8 ra[ETH_ALEN];
++	u8 ta[ETH_ALEN];
++	bool valid;
++};
++
++/* Only decrypted unicast data frames may take the shortcuts below. */
++static bool ath10k_rx_is_fast(const struct sk_buff *skb,
++			      const struct ieee80211_rx_status *status)
++{
++	const struct ieee80211_hdr *hdr = (const void *)skb->data;
++
++	return skb_headlen(skb) >= sizeof(struct ieee80211_hdr_3addr) &&
++	       (status->flag & RX_FLAG_DECRYPTED) &&
++	       !(status->flag & (RX_FLAG_FAILED_FCS_CRC |
++				 RX_FLAG_ONLY_MONITOR)) &&
++	       ieee80211_is_data_present(hdr->frame_control) &&
++	       !is_multicast_ether_addr(hdr->addr1);
++}
++
++/* Frames usually come in bursts from one station. Look it up once per burst
++ * instead of letting mac80211 do that for each frame.
++ */
++static struct ieee80211_sta *
++ath10k_rx_find_sta(struct ath10k *ar, const struct sk_buff *skb,
++		   struct ath10k_rx_sta_cache *cache)
++{
++	const struct ieee80211_hdr *hdr = (const void *)skb->data;
++
++	if (!cache->valid || !ether_addr_equal(cache->ta, hdr->addr2) ||
++	    !ether_addr_equal(cache->ra, hdr->addr1)) {
++		ether_addr_copy(cache->ta, hdr->addr2);
++		ether_addr_copy(cache->ra, hdr->addr1);
++		cache->sta = ieee80211_find_sta_by_ifaddr(ar->hw, hdr->addr2,
++							  hdr->addr1);
++		cache->valid = true;
++	}
++
++	return cache->sta;
++}
++
++/* Set a cheap flow hash, so that the stack does not have to dissect the frame
++ * and run siphash over it. All frames of a flow must get the same hash, or the
++ * ethernet driver would spread them over several queues. Leave everything that
++ * is not plain IPv4 TCP or UDP to the stack.
++ */
++static void ath10k_rx_set_hash(struct sk_buff *skb,
++			       const struct ieee80211_rx_status *status)
++{
++	struct ieee80211_hdr *hdr = (void *)skb->data;
++	unsigned int len = skb_headlen(skb);
++	unsigned int off = ieee80211_hdrlen(hdr->frame_control);
++	unsigned int ihl;
++	const u8 *p;
++	u32 hash;
++
++	/* Mesh frames have a mesh header in front of the SNAP header. */
++	if (ieee80211_has_a4(hdr->frame_control))
++		return;
++
++	if (ieee80211_has_morefrags(hdr->frame_control) ||
++	    (hdr->seq_ctrl & cpu_to_le16(IEEE80211_SCTL_FRAG)))
++		return;
++
++	if (len < off)
++		return;
++
++	if (ieee80211_is_data_qos(hdr->frame_control) &&
++	    (*ieee80211_get_qos_ctl(hdr) & IEEE80211_QOS_CTL_A_MSDU_PRESENT))
++		return;
++
++	/* A header of another length makes the SNAP check below fail. */
++	if (ieee80211_has_protected(hdr->frame_control) &&
++	    !(status->flag & RX_FLAG_IV_STRIPPED))
++		off += IEEE80211_CCMP_HDR_LEN;
++
++	if (len < off + sizeof(rfc1042_header) + 2 + sizeof(struct iphdr))
++		return;
++
++	p = skb->data + off;
++	if (memcmp(p, rfc1042_header, sizeof(rfc1042_header)) ||
++	    get_unaligned_be16(p + sizeof(rfc1042_header)) != ETH_P_IP)
++		return;
++
++	off += sizeof(rfc1042_header) + 2;
++	p = skb->data + off;
++	ihl = (p[0] & 0x0f) * 4;
++	if ((p[0] >> 4) != 4 || ihl < sizeof(struct iphdr) ||
++	    len < off + ihl + 4)
++		return;
++
++	if (get_unaligned_be16(p + offsetof(struct iphdr, frag_off)) &
++	    (IP_MF | IP_OFFSET))
++		return;
++
++	if (p[offsetof(struct iphdr, protocol)] != IPPROTO_TCP &&
++	    p[offsetof(struct iphdr, protocol)] != IPPROTO_UDP)
++		return;
++
++	hash = jhash_3words(get_unaligned_le32(p + offsetof(struct iphdr, saddr)),
++			    get_unaligned_le32(p + offsetof(struct iphdr, daddr)),
++			    get_unaligned_le32(p + ihl),
++			    ath10k_rx_hash_seed ^
++			    p[offsetof(struct iphdr, protocol)]);
++
++	/* Zero means that there is no hash. */
++	skb_set_hash(skb, hash ?: 1, PKT_HASH_TYPE_L4);
++}
++
++static void ath10k_htt_rx_h_queue_msdu(struct sk_buff_head *list,
+ 				       struct ieee80211_rx_status *rx_status,
+ 				       struct sk_buff *skb)
+ {
+@@ -1460,12 +1585,28 @@
+ 	status = IEEE80211_SKB_RXCB(skb);
+ 	*status = *rx_status;
+ 
+-	skb_queue_tail(&ar->htt.rx_msdus_q, skb);
++	__skb_queue_tail(list, skb);
+ }
+ 
+-static void ath10k_process_rx(struct ath10k *ar, struct sk_buff *skb)
++/* Hand a burst over to ath10k_htt_rx_deliver_msdu(), taking the lock once. */
++static void ath10k_htt_rx_h_queue_list(struct ath10k *ar,
++				       struct sk_buff_head *list)
++{
++	struct sk_buff_head *q = &ar->htt.rx_msdus_q;
++
++	if (skb_queue_empty(list))
++		return;
++
++	spin_lock_bh(&q->lock);
++	skb_queue_splice_tail_init(list, q);
++	spin_unlock_bh(&q->lock);
++}
++
++static void ath10k_process_rx(struct ath10k *ar, struct sk_buff *skb,
++			      struct ath10k_rx_sta_cache *cache)
+ {
+ 	struct ieee80211_rx_status *status;
++	struct ieee80211_sta *sta = NULL;
+ 	struct ieee80211_hdr *hdr = (struct ieee80211_hdr *)skb->data;
+ 	char tid[32];
+ 
+@@ -1506,7 +1647,12 @@
+ 	trace_ath10k_rx_hdr(ar, skb->data, skb->len);
+ 	trace_ath10k_rx_payload(ar, skb->data, skb->len);
+ 
+-	ieee80211_rx_napi(ar->hw, NULL, skb, &ar->napi);
++	if (cache && ath10k_rx_is_fast(skb, status)) {
++		sta = ath10k_rx_find_sta(ar, skb, cache);
++		ath10k_rx_set_hash(skb, status);
++	}
++
++	ieee80211_rx_napi(ar->hw, sta, skb, &ar->napi);
+ }
+ 
+ static int ath10k_htt_rx_nwifi_hdrlen(struct ath10k *ar,
+@@ -2239,7 +2385,9 @@
+ {
+ 	struct sk_buff *msdu;
+ 	struct sk_buff *first_subframe;
++	struct sk_buff_head list;
+ 
++	__skb_queue_head_init(&list);
+ 	first_subframe = skb_peek(amsdu);
+ 
+ 	while ((msdu = __skb_dequeue(amsdu))) {
+@@ -2256,8 +2404,10 @@
+ 			status->flag |= RX_FLAG_ALLOW_SAME_PN;
+ 		}
+ 
+-		ath10k_htt_rx_h_queue_msdu(ar, status, msdu);
++		ath10k_htt_rx_h_queue_msdu(&list, status, msdu);
+ 	}
++
++	ath10k_htt_rx_h_queue_list(ar, &list);
+ }
+ 
+ static int ath10k_unchain_msdu(struct ath10k* ar, struct sk_buff_head *amsdu,
+@@ -3496,9 +3646,12 @@
+ 	struct ath10k_htt *htt = &ar->htt;
+ 	struct ieee80211_rx_status *status = &htt->rx_status;
+ 	struct htt_rx_offload_msdu *rx;
++	struct sk_buff_head done;
+ 	struct sk_buff *msdu;
+ 	size_t offset;
+ 
++	__skb_queue_head_init(&done);
++
+ 	while ((msdu = __skb_dequeue(list))) {
+ 		/* Offloaded frames don't have Rx descriptor. Instead they have
+ 		 * a short meta information header.
+@@ -3536,8 +3689,10 @@
+ 
+ 		ath10k_htt_rx_h_rx_offload_prot(status, msdu);
+ 		ath10k_htt_rx_h_channel(ar, status, NULL, rx->vdev_id);
+-		ath10k_htt_rx_h_queue_msdu(ar, status, msdu);
++		ath10k_htt_rx_h_queue_msdu(&done, status, msdu);
+ 	}
++
++	ath10k_htt_rx_h_queue_list(ar, &done);
+ }
+ 
+ static int ath10k_htt_rx_in_ord_ind(struct ath10k *ar, struct sk_buff *skb)
+@@ -4671,18 +4826,35 @@
+ 
+ static int ath10k_htt_rx_deliver_msdu(struct ath10k *ar, int quota, int budget)
+ {
++	struct sk_buff_head *q = &ar->htt.rx_msdus_q;
++	struct ath10k_rx_sta_cache cache = {};
++	bool fast = READ_ONCE(ath10k_rx_fast);
++	struct sk_buff_head list;
+ 	struct sk_buff *skb;
+ 
+-	while (quota < budget) {
+-		if (skb_queue_empty(&ar->htt.rx_msdus_q))
+-			break;
++	if (quota >= budget || skb_queue_empty(q))
++		return quota;
+ 
+-		skb = skb_dequeue(&ar->htt.rx_msdus_q);
+-		if (!skb)
+-			break;
+-		ath10k_process_rx(ar, skb);
++	/* Take the lock once per burst, not once per frame. */
++	__skb_queue_head_init(&list);
++	spin_lock_bh(&q->lock);
++	skb_queue_splice_init(q, &list);
++	spin_unlock_bh(&q->lock);
++
++	/* The cached station must not be used outside of this section. */
++	rcu_read_lock();
++	while (quota < budget && (skb = __skb_dequeue(&list))) {
++		ath10k_process_rx(ar, skb, fast ? &cache : NULL);
+ 		quota++;
+ 	}
++	rcu_read_unlock();
++
++	/* Over budget: put the rest back in front, for the next poll. */
++	if (!skb_queue_empty(&list)) {
++		spin_lock_bh(&q->lock);
++		skb_queue_splice(&list, q);
++		spin_unlock_bh(&q->lock);
++	}
+ 
+ 	return quota;
+ }
