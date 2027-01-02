@@ -1,0 +1,324 @@
+ath10k-ct: push tx frames from one thread per radio
+
+ath10k_mac_op_wake_tx_queue() pushes frames to the target from the CPU
+that queued them, with the netdev tx lock and queue_lock held. With RPS
+on two CPUs, each of them spent a third of its time spinning on the
+netdev tx lock during a download on IPQ4019.
+
+Only queue the frame there and let a thread push it, as mt76 does. Tx
+completions wake the same thread. Write N to the tx_worker module
+parameter to push in place again.
+
+mac80211 stops the queues before it calls ath10k_flush(), so frames that
+the thread did not push yet stay queued during a flush. In station mode
+the last EAPOL frame can thus go out after the key is set. AP and mesh
+(SAE) do not depend on this.
+
+--- a/ath10k-7.4/core.c
++++ b/ath10k-7.4/core.c
+@@ -4137,6 +4137,9 @@
+ 			ath10k_wmi_check_apply_board_power_ctl_table(ar);
+ 	}
+ 
++	/* The tx lock and the msdu ids are set up by now. */
++	ath10k_mac_tx_worker_enable(ar);
++
+ 	return 0;
+ 
+ err_hif_stop:
+@@ -4178,6 +4181,7 @@
+ void ath10k_core_stop(struct ath10k *ar)
+ {
+ 	lockdep_assert_held(&ar->conf_mutex);
++	ath10k_mac_tx_worker_disable(ar);
+ 	ath10k_debug_stop(ar);
+ 
+ 	/* try to suspend target */
+@@ -4617,10 +4621,14 @@
+ 	if (!ar->napi_dev)
+ 		goto err_free_tx_complete;
+ 
+-	ret = ath10k_coredump_create(ar);
++	ret = ath10k_mac_tx_worker_create(ar);
+ 	if (ret)
+ 		goto err_free_netdev;
+ 
++	ret = ath10k_coredump_create(ar);
++	if (ret)
++		goto err_stop_tx_worker;
++
+ 	ret = ath10k_debug_create(ar);
+ 	if (ret)
+ 		goto err_free_coredump;
+@@ -4629,6 +4637,8 @@
+ 
+ err_free_coredump:
+ 	ath10k_coredump_destroy(ar);
++err_stop_tx_worker:
++	ath10k_mac_tx_worker_destroy(ar);
+ err_free_netdev:
+ 	free_netdev(ar->napi_dev);
+ err_free_tx_complete:
+@@ -4652,6 +4662,7 @@
+ 
+ 	destroy_workqueue(ar->workqueue_tx_complete);
+ 
++	ath10k_mac_tx_worker_destroy(ar);
+ 	free_netdev(ar->napi_dev);
+ 	ath10k_debug_destroy(ar);
+ 	ath10k_coredump_destroy(ar);
+--- a/ath10k-7.4/htt.h
++++ b/ath10k-7.4/htt.h
+@@ -14,6 +14,7 @@
+ #include <linux/dmapool.h>
+ #include <linux/hashtable.h>
+ #include <linux/kfifo.h>
++#include <linux/kthread.h>
+ #include <net/mac80211.h>
+ 
+ #include "htc.h"
+@@ -1948,6 +1949,14 @@
+ 	struct idr pending_tx;
+ 	wait_queue_head_t empty_tx_wq;
+ 
++	/* Pushes frames from the mac80211 txqs to the target. Parked unless
++	 * the core is started.
++	 */
++	struct task_struct *tx_worker;
++	unsigned long tx_worker_state;
++	bool tx_worker_enabled; /* protected by conf_mutex */
++	bool tx_retry; /* frames left in a txq may go out now */
++
+ 	/* FIFO for storing tx done status {ack, no-ack, discard} and msdu id */
+ 	DECLARE_KFIFO_PTR(txdone_fifo, struct htt_tx_done);
+ 
+@@ -2523,6 +2532,10 @@
+ void ath10k_htt_tx_txq_recalc(struct ieee80211_hw *hw,
+ 			      struct ieee80211_txq *txq);
+ void ath10k_htt_tx_txq_sync(struct ath10k *ar);
++int ath10k_mac_tx_worker_create(struct ath10k *ar);
++void ath10k_mac_tx_worker_destroy(struct ath10k *ar);
++void ath10k_mac_tx_worker_enable(struct ath10k *ar);
++void ath10k_mac_tx_worker_disable(struct ath10k *ar);
+ void ath10k_htt_tx_dec_pending(struct ath10k_htt *htt);
+ int ath10k_htt_tx_inc_pending(struct ath10k_htt *htt);
+ void ath10k_htt_tx_mgmt_dec_pending(struct ath10k_htt *htt);
+--- a/ath10k-7.4/htt_rx.c
++++ b/ath10k-7.4/htt_rx.c
+@@ -3924,6 +3924,8 @@
+ 
+ 	rcu_read_unlock();
+ 
++	/* The mode can have changed, so there can be a backlog to push. */
++	WRITE_ONCE(ar->htt.tx_retry, true);
+ 	ath10k_mac_tx_push_pending(ar);
+ }
+ 
+--- a/ath10k-7.4/mac.c
++++ b/ath10k-7.4/mac.c
+@@ -5308,6 +5308,153 @@
+ 	return ret;
+ }
+ 
++/* Let one thread push the frames. Otherwise each CPU that queues a frame also
++ * pushes it, with the netdev tx lock and queue_lock held, and the other CPUs
++ * spin on those locks for the whole time.
++ */
++static bool ath10k_tx_worker = true;
++module_param_named(tx_worker, ath10k_tx_worker, bool, 0644);
++MODULE_PARM_DESC(tx_worker, "Push tx frames from one thread per radio (default: Y)");
++
++#define ATH10K_TX_WORKER_SCHEDULED	0
++#define ATH10K_TX_WORKER_BUDGET		64
++
++static void ath10k_mac_tx_worker_schedule(struct ath10k *ar)
++{
++	struct ath10k_htt *htt = &ar->htt;
++
++	if (!test_and_set_bit(ATH10K_TX_WORKER_SCHEDULED, &htt->tx_worker_state))
++		wake_up_process(htt->tx_worker);
++}
++
++/* Returns true if it stopped at the budget, so there can be more to push. */
++static bool ath10k_mac_tx_worker_push_ac(struct ath10k *ar, u32 ac)
++{
++	struct ieee80211_hw *hw = ar->hw;
++	int budget = ATH10K_TX_WORKER_BUDGET;
++	struct ieee80211_txq *txq;
++	int ret = 0;
++
++	ieee80211_txq_schedule_start(hw, ac);
++	while (budget > 0 && (txq = ieee80211_next_txq(hw, ac))) {
++		while (budget > 0 && ath10k_mac_tx_can_push(hw, txq)) {
++			ret = ath10k_mac_tx_push_txq(hw, txq);
++			if (ret < 0)
++				break;
++			budget--;
++		}
++		ieee80211_return_txq(hw, txq, false);
++		ath10k_htt_tx_txq_update(hw, txq);
++		/* Failed, and not because the txq had nothing to give. */
++		if (ret < 0 && ret != -ENOENT)
++			WRITE_ONCE(ar->htt.tx_retry, true);
++		/* No room in the target. A tx completion wakes us once half
++		 * of the room is free, see ath10k_mac_tx_push_pending().
++		 */
++		if (ret == -EBUSY)
++			break;
++	}
++	ieee80211_txq_schedule_end(hw, ac);
++
++	return budget <= 0;
++}
++
++static void ath10k_mac_tx_worker_push(struct ath10k *ar)
++{
++	bool more = false;
++	u32 ac;
++
++	if (ar->htt.tx_q_state.mode != HTT_TX_MODE_SWITCH_PUSH)
++		return;
++
++	for (ac = 0; ac < IEEE80211_NUM_ACS; ac++) {
++		/* Only contended while tx_worker is being switched. */
++		spin_lock_bh(&ar->queue_lock[ac]);
++		rcu_read_lock();
++		more |= ath10k_mac_tx_worker_push_ac(ar, ac);
++		rcu_read_unlock();
++		spin_unlock_bh(&ar->queue_lock[ac]);
++	}
++
++	if (more)
++		ath10k_mac_tx_worker_schedule(ar);
++}
++
++static int ath10k_mac_tx_worker_fn(void *data)
++{
++	struct ath10k *ar = data;
++	struct ath10k_htt *htt = &ar->htt;
++
++	while (!kthread_should_stop()) {
++		set_current_state(TASK_INTERRUPTIBLE);
++
++		/* Again, a stop before the line above did not wake us. */
++		if (kthread_should_stop())
++			break;
++
++		if (kthread_should_park()) {
++			kthread_parkme();
++			continue;
++		}
++
++		if (!test_and_clear_bit(ATH10K_TX_WORKER_SCHEDULED,
++					&htt->tx_worker_state)) {
++			schedule();
++			continue;
++		}
++
++		__set_current_state(TASK_RUNNING);
++		ath10k_mac_tx_worker_push(ar);
++		cond_resched();
++	}
++	__set_current_state(TASK_RUNNING);
++
++	return 0;
++}
++
++int ath10k_mac_tx_worker_create(struct ath10k *ar)
++{
++	struct task_struct *task;
++
++	task = kthread_create(ath10k_mac_tx_worker_fn, ar, "ath10k-tx %s",
++			      dev_name(ar->dev));
++	if (IS_ERR(task))
++		return PTR_ERR(task);
++
++	ar->htt.tx_worker = task;
++	kthread_park(task);
++
++	return 0;
++}
++
++void ath10k_mac_tx_worker_destroy(struct ath10k *ar)
++{
++	kthread_stop(ar->htt.tx_worker);
++}
++
++void ath10k_mac_tx_worker_enable(struct ath10k *ar)
++{
++	lockdep_assert_held(&ar->conf_mutex);
++
++	if (ar->htt.tx_worker_enabled)
++		return;
++
++	ar->htt.tx_worker_enabled = true;
++	kthread_unpark(ar->htt.tx_worker);
++	ath10k_mac_tx_worker_schedule(ar);
++}
++
++void ath10k_mac_tx_worker_disable(struct ath10k *ar)
++{
++	lockdep_assert_held(&ar->conf_mutex);
++
++	if (!ar->htt.tx_worker_enabled)
++		return;
++
++	ar->htt.tx_worker_enabled = false;
++	kthread_park(ar->htt.tx_worker);
++}
++
+ void ath10k_mac_tx_push_pending(struct ath10k *ar)
+ {
+ 	struct ieee80211_hw *hw = ar->hw;
+@@ -5319,6 +5466,18 @@
+ 	if (ar->htt.num_pending_tx >= (ar->htt.max_num_pending_tx / 2))
+ 		return;
+ 
++	if (READ_ONCE(ath10k_tx_worker)) {
++		/* NAPI gets here after each poll. Leave the thread alone if
++		 * the poll only received frames. New frames wake it from
++		 * ath10k_mac_op_wake_tx_queue().
++		 */
++		if (READ_ONCE(ar->htt.tx_retry)) {
++			WRITE_ONCE(ar->htt.tx_retry, false);
++			ath10k_mac_tx_worker_schedule(ar);
++		}
++		return;
++	}
++
+ 	rcu_read_lock();
+ 	for (ac = 0; ac < IEEE80211_NUM_ACS; ac++) {
+ 		if (ath10k_mac_schedule_txq(hw, ac) == -EBUSY)
+@@ -5641,6 +5800,12 @@
+ 	int ret;
+ 	u8 ac = txq->ac;
+ 
++	if (ar->htt.tx_q_state.mode == HTT_TX_MODE_SWITCH_PUSH &&
++	    READ_ONCE(ath10k_tx_worker)) {
++		ath10k_mac_tx_worker_schedule(ar);
++		return;
++	}
++
+ 	ath10k_htt_tx_txq_update(hw, txq);
+ 	if (ar->htt.tx_q_state.mode != HTT_TX_MODE_SWITCH_PUSH)
+ 		return;
+@@ -5685,6 +5850,9 @@
+ 
+ 	lockdep_assert_held(&ar->conf_mutex);
+ 
++	/* Stop pushing before the peers go away. */
++	ath10k_mac_tx_worker_disable(ar);
++
+ 	clear_bit(ATH10K_CAC_RUNNING, &ar->dev_flags);
+ 	ar->filter_flags = 0;
+ 	ar->monitor = false;
+--- a/ath10k-7.4/txrx.c
++++ b/ath10k-7.4/txrx.c
+@@ -211,6 +211,7 @@
+ 	flags = skb_cb->flags;
+ 	ath10k_htt_tx_free_msdu_id(htt, tx_done->msdu_id);
+ 	ath10k_htt_tx_dec_pending(htt);
++	WRITE_ONCE(htt->tx_retry, true);
+ 	spin_unlock_bh(&htt->tx_lock);
+ 
+ 	rcu_read_lock();

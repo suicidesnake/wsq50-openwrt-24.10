@@ -142,6 +142,12 @@ jobs:
           # Only the fixed one may use disable_work_sync()
           grep -w disable_work_sync fixed.sym
           if grep -w disable_work_sync unchanged.sym; then exit 1; fi
+          # Same for the tx thread
+          grep -w kthread_park fixed.sym
+          if grep -w kthread_park unchanged.sym; then exit 1; fi
+          # New compiler warnings
+          for n in unchanged fixed; do grep -oE 'ath10k-7.4/[a-z_]+\.[ch]:.*(warning|error):.*' out/$n/build.log | sed -E 's/:[0-9]+:[0-9]+:/:/' | sort -u > $n.warn || true; done
+          if comm -13 unchanged.warn fixed.warn | grep .; then exit 1; fi
           sha256sum out/*/*.ko
       - uses: actions/upload-artifact@v4
         if: always()
