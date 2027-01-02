@@ -1,0 +1,118 @@
+name: build-cpuprof
+on:
+  push:
+    branches: ['debug-6.18']
+    paths: ['cpuprof/**', '.github/workflows/cpuprof.yml']
+permissions:
+  contents: read
+concurrency:
+  group: build-cpuprof
+  cancel-in-progress: true
+defaults:
+  run:
+    shell: bash
+env:
+  # Kernel of the installed firmware
+  TARGET_VERSION: 6.18.68
+  # The official SDK for it is gone. This one has a newer kernel with the same
+  # configuration hash; its headers are taken back to TARGET_VERSION below.
+  SDK_VERSION: 6.18.71
+  KERNEL_HASH: d97bfc1ddc72d761695472a4fffbfc24
+  SDK_PATH: snapshots/targets/ipq40xx/generic
+  SDK_FILE: openwrt-sdk-ipq40xx-generic_gcc-15.3.0_musl_eabi.Linux-x86_64.tar.zst
+  # Source of the installed firmware, r39764
+  OPENWRT_COMMIT: b1a5dd519a2a62de7b2103972f7fe102ef279925
+jobs:
+  module:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v4
+        with: {path: repo}
+      - name: Prepare runner
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq build-essential flex bison gawk gettext git libncurses-dev libssl-dev libelf-dev python3-setuptools rsync swig unzip zlib1g-dev file wget zstd patchutils xz-utils aria2
+      # The server replaces this file every day: keep the one that worked
+      - uses: actions/cache/restore@v4
+        id: sdk
+        with:
+          path: sdk.tar.zst
+          key: sdk-${{ env.SDK_VERSION }}-${{ env.KERNEL_HASH }}
+      - name: Download the official SDK
+        if: steps.sdk.outputs.cache-hit != 'true'
+        timeout-minutes: 90
+        run: |
+          for i in $(seq 1 20); do
+            curl -fsSL --compressed --http1.1 -m 400 -o sums "https://downloads.openwrt.org/$SDK_PATH/sha256sums" && break
+            sleep 5
+          done
+          sum=$(sed -n "s/^\([0-9a-f]\{64\}\) \*$SDK_FILE\$/\1/p" sums)
+          echo "SDK sha256: $sum" | tee -a "$GITHUB_STEP_SUMMARY"
+          [ ${#sum} = 64 ]
+          # Each connection is slow and gets dropped: fetch it in parts
+          for i in $(seq 1 10); do
+            aria2c -c -s 12 -x 4 -k 4M --max-tries=0 --retry-wait=3 --timeout=30 --file-allocation=none \
+              --summary-interval=60 --console-log-level=warn --checksum=sha-256=$sum -o sdk.tar.zst \
+              "https://downloads.openwrt.org/$SDK_PATH/$SDK_FILE" \
+              "https://downloads.cdn.openwrt.org/$SDK_PATH/$SDK_FILE" \
+              "https://mirrors.ustc.edu.cn/openwrt/$SDK_PATH/$SDK_FILE" && break
+            sleep 5
+          done
+          echo "$sum  sdk.tar.zst" | sha256sum -c
+      - uses: actions/cache/save@v4
+        if: steps.sdk.outputs.cache-hit != 'true'
+        with:
+          path: sdk.tar.zst
+          key: ${{ steps.sdk.outputs.cache-primary-key }}
+      - name: Official SDK
+        run: |
+          mkdir sdk
+          tar --zstd -xf sdk.tar.zst -C sdk --strip-components=1
+          h=$(sed -n 's/^ *LINUX_VERMAGIC:=.*,\([0-9a-f]\{32\}\)).*/\1/p' sdk/include/kernel.mk)
+          echo "SDK $h, installed $KERNEL_HASH" | tee -a "$GITHUB_STEP_SUMMARY"
+          [ "$h" = "$KERNEL_HASH" ]
+      - name: Headers of the installed kernel
+        run: |
+          mkdir incr
+          cd incr
+          for v in 68-69 69-70 70-71; do curl -fsSL --retry 3 -o $v.xz https://cdn.kernel.org/pub/linux/kernel/v6.x/incr/patch-6.18.$v.xz; done
+          sha256sum -c <<'EOF'
+          55f92a18b91ab5b761933b4333f2ea955336188aa43ea70e89b006c4cf48392b  68-69.xz
+          4e651b8875c0a63f60965c84bf584540dabccbe3a58723ddd288a37dd3ac2822  69-70.xz
+          e8a7e4230333549fee1a9b1ff4c91cbb7d70f7199d8ac3d28b97ea48586ff109  70-71.xz
+          EOF
+          cd ../sdk/build_dir/target-*/linux-ipq40xx_generic/linux-"$SDK_VERSION"
+          for v in 70-71 69-70 68-69; do
+            xz -dc "$GITHUB_WORKSPACE/incr/$v.xz" > ../$v.patch
+            # The SDK ships only the headers of its own architecture
+            for f in $(sed -n 's,^+++ b/\(\(include\|arch/arm/include\)/[^[:space:]]*\).*,\1,p' ../$v.patch); do
+              [ -f "$f" ] || { echo "not in the SDK: $f"; continue; }
+              filterdiff -p1 -i "$f" ../$v.patch 2>/dev/null | patch -R -p1 --no-backup-if-mismatch
+            done
+          done
+          grep -rn "$SDK_VERSION" include/generated/utsrelease.h include/config/kernel.release
+          sed -i "s/$SDK_VERSION/$TARGET_VERSION/" include/generated/utsrelease.h include/config/kernel.release
+      - name: Module
+        working-directory: sdk
+        run: |
+          cp -r ../repo/cpuprof/wsq50-cpuprof package/
+          # The SDK deletes the build directory of a package by default
+          sed -i '/CONFIG_AUTOREMOVE/d' .config 2>/dev/null || true
+          echo '# CONFIG_AUTOREMOVE is not set' >> .config
+          make defconfig
+          if grep -x 'CONFIG_AUTOREMOVE=y' .config; then exit 1; fi
+          make package/wsq50-cpuprof/compile V=s 2>&1 | tee module.log | tail -n 80
+          # OpenWrt strips MODULE_DESCRIPTION() from every module
+          if grep -E '^(WARNING|ERROR): modpost|cpuprof.*warning:|undefined!' module.log | grep -v 'missing MODULE_DESCRIPTION()'; then exit 1; fi
+          mkdir ../out
+          cp build_dir/target-*/linux-ipq40xx_generic/wsq50-cpuprof*/wsq50-cpuprof.ko ../out/
+          strings ../out/wsq50-cpuprof.ko | grep -E '^(vermagic|depends|name)=' | tee -a "$GITHUB_STEP_SUMMARY"
+          strings ../out/wsq50-cpuprof.ko | grep -q "^vermagic=$TARGET_VERSION "
+          readelf -SW ../out/wsq50-cpuprof.ko
+          readelf -sW ../out/wsq50-cpuprof.ko | awk '$7=="UND"{print $8}'
+          sha256sum ../out/*
+      - uses: actions/upload-artifact@v4
+        with:
+          name: wsq50-cpuprof
+          path: out/
