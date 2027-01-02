@@ -148,6 +148,9 @@ jobs:
           # Same for the receive shortcuts
           grep -w rx_fast fixed.str
           if grep -w rx_fast unchanged.str; then exit 1; fi
+          # Same for the rx block-ack sessions
+          grep -w rx_ba_fix fixed.str
+          if grep -w rx_ba_fix unchanged.str; then exit 1; fi
           # New compiler warnings
           for n in unchanged fixed; do grep -oE 'ath10k-7.4/[a-z_]+\.[ch]:.*(warning|error):.*' out/$n/build.log | sed -E 's/:[0-9]+:[0-9]+:/:/' | sort -u > $n.warn || true; done
           if comm -13 unchanged.warn fixed.warn | grep .; then exit 1; fi

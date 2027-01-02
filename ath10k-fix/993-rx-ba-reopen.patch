@@ -1,0 +1,306 @@
+ath10k-ct: reopen rx block-ack sessions that mac80211 has lost
+
+When a peer closes an rx block-ack session and opens it again at once,
+mac80211 can end up without one, while the firmware and the peer go on
+with A-MPDUs. Nothing repairs that until the peer connects again. The
+frames are then not reordered, and each one that comes late is dropped as
+a CCMP replay. A phone lost 1 to 2 % of its frames that way, and sent at
+200 instead of 330 Mbit/s.
+
+Keep track of what the firmware has negotiated and of what mac80211 has
+open, and compare the two each time mac80211 has opened or closed one.
+Sessions that mac80211 closes on its own stay closed.
+
+It is not proven yet that this race is what hits the phone. Also count
+A-MPDUs that keep coming in without a session, and with rx_ba_fix=2 open
+one for them.
+
+--- a/ath10k-7.4/core.h
++++ b/ath10k-7.4/core.h
+@@ -610,6 +610,17 @@
+ 	unsigned long ba_last_reset;	/* jiffies */
+ 	unsigned long ba_tids;		/* Sessions to reset */
+ 	struct work_struct ba_reset_wk;
++
++	/* Rx block-ack sessions, a bit per tid, protected by ar->data_lock:
++	 * see ath10k_mac_rx_ba_event()
++	 */
++	u16 rx_ba_want;		/* The firmware has it */
++	u16 rx_ba_have;		/* mac80211 has it */
++	u16 rx_ba_stopping;	/* mac80211 was asked to stop it */
++	/* A-MPDUs without a session, in jiffies. For the rx path. */
++	unsigned long rx_ba_miss_first[IEEE80211_NUM_UPS];
++	unsigned long rx_ba_miss_last[IEEE80211_NUM_UPS];
++
+ 	struct ath10k_htt_tx_stats *tx_stats;
+ 	u32 ucast_cipher;
+ 
+--- a/ath10k-7.4/htt_rx.c
++++ b/ath10k-7.4/htt_rx.c
+@@ -1650,6 +1650,8 @@
+ 	if (cache && ath10k_rx_is_fast(skb, status)) {
+ 		sta = ath10k_rx_find_sta(ar, skb, cache);
+ 		ath10k_rx_set_hash(skb, status);
++		if (sta)
++			ath10k_mac_rx_ba_check(ar, sta, skb);
+ 	}
+ 
+ 	ieee80211_rx_napi(ar->hw, sta, skb, &ar->napi);
+@@ -3536,7 +3538,7 @@
+ 		   "htt rx start rx ba session sta %pM tid %u size %u\n",
+ 		   peer->addr, tid, ev->window_size);
+ 
+-	ieee80211_start_rx_ba_session_offl(arvif->vif, peer->addr, tid);
++	ath10k_mac_rx_ba_event(ar, arvif, peer, tid, true);
+ 	spin_unlock_bh(&ar->data_lock);
+ }
+ 
+@@ -3576,7 +3578,7 @@
+ 		   "htt rx stop rx ba session sta %pM tid %u\n",
+ 		   peer->addr, tid);
+ 
+-	ieee80211_stop_rx_ba_session_offl(arvif->vif, peer->addr, tid);
++	ath10k_mac_rx_ba_event(ar, arvif, peer, tid, false);
+ 	spin_unlock_bh(&ar->data_lock);
+ }
+ 
+--- a/ath10k-7.4/mac.c
++++ b/ath10k-7.4/mac.c
+@@ -17,6 +17,7 @@
+ #include <linux/bitfield.h>
+ #include <linux/random.h>
+ #include <linux/module.h>
++#include <linux/ratelimit.h>
+ 
+ #include "hif.h"
+ #include "core.h"
+@@ -10068,6 +10069,200 @@
+ 			    offset, vdev_param, ret);
+ }
+ 
++static int ath10k_rx_ba_fix = 1;
++module_param_named(rx_ba_fix, ath10k_rx_ba_fix, int, 0644);
++MODULE_PARM_DESC(rx_ba_fix, "Keep rx block-ack sessions: 0 leave it to mac80211, 1 when a peer closes and opens one at once, 2 also open one when A-MPDUs come in without");
++
++enum {
++	ATH10K_RX_BA_RACES,		/* Closed and opened at once: see below */
++	ATH10K_RX_BA_MISSING,		/* A-MPDUs without a session */
++	ATH10K_RX_BA_FRAMES_AMPDU,	/* With a session, by kind of frame */
++	ATH10K_RX_BA_FRAMES_OTHER,
++	ATH10K_RX_BA_STATS,
++};
++
++/* For a human to read: updates from several CPUs may get lost. */
++static unsigned int ath10k_rx_ba_stats[ATH10K_RX_BA_STATS];
++module_param_array_named(rx_ba_stats, ath10k_rx_ba_stats, uint, NULL, 0444);
++MODULE_PARM_DESC(rx_ba_stats, "Sessions closed and opened again at once, A-MPDUs without a session, A-MPDU frames and other frames with a session");
++
++static DEFINE_RATELIMIT_STATE(ath10k_rx_ba_rs, 10 * HZ, 5);
++
++/* The firmware negotiates rx block-ack sessions, mac80211 reorders. Its
++ * worker handles a pending start before a pending stop. When a peer closes a
++ * session and opens it again before the worker runs, the start finds the old
++ * session and does nothing, then the stop removes it. From then on frames
++ * that come late, after a retry, fail the CCMP replay check.
++ *
++ * mac80211 tells in ampdu_action when it has really opened or closed one.
++ * So ask it for a stop only when there is something to stop, and compare with
++ * what the peer wants by now each time one is done.
++ */
++static void ath10k_mac_rx_ba_stop(struct ath10k_sta *arsta, const u8 *addr,
++				  u16 tid)
++{
++	arsta->rx_ba_stopping |= BIT(tid);
++	ieee80211_stop_rx_ba_session_offl(arsta->arvif->vif, addr, tid);
++}
++
++void ath10k_mac_rx_ba_event(struct ath10k *ar, struct ath10k_vif *arvif,
++			    struct ath10k_peer *peer, u16 tid, bool start)
++{
++	bool fix = READ_ONCE(ath10k_rx_ba_fix) > 0;
++	struct ath10k_sta *arsta;
++
++	lockdep_assert_held(&ar->data_lock);
++
++	if (!peer->sta) {
++		if (start)
++			ieee80211_start_rx_ba_session_offl(arvif->vif, peer->addr, tid);
++		else
++			ieee80211_stop_rx_ba_session_offl(arvif->vif, peer->addr, tid);
++		return;
++	}
++
++	arsta = (struct ath10k_sta *)peer->sta->drv_priv;
++
++	if (start) {
++		arsta->rx_ba_want |= BIT(tid);
++		ieee80211_start_rx_ba_session_offl(arvif->vif, peer->addr, tid);
++	} else {
++		arsta->rx_ba_want &= ~BIT(tid);
++		/* Else there is none, or a stop is on its way already, or
++		 * ath10k_mac_rx_ba_opened() stops it
++		 */
++		if ((arsta->rx_ba_have & ~arsta->rx_ba_stopping) & BIT(tid))
++			ath10k_mac_rx_ba_stop(arsta, peer->addr, tid);
++		else if (!fix)
++			ieee80211_stop_rx_ba_session_offl(arvif->vif, peer->addr, tid);
++	}
++}
++
++static void ath10k_mac_rx_ba_opened(struct ath10k *ar,
++				    struct ieee80211_sta *sta, u16 tid)
++{
++	struct ath10k_sta *arsta = (struct ath10k_sta *)sta->drv_priv;
++
++	spin_lock_bh(&ar->data_lock);
++	WRITE_ONCE(arsta->rx_ba_have, arsta->rx_ba_have | BIT(tid));
++	if (tid < IEEE80211_NUM_UPS)
++		WRITE_ONCE(arsta->rx_ba_miss_first[tid], 0);
++	if (READ_ONCE(ath10k_rx_ba_fix) > 0 && !(arsta->rx_ba_want & BIT(tid)))
++		ath10k_mac_rx_ba_stop(arsta, sta->addr, tid);
++	spin_unlock_bh(&ar->data_lock);
++}
++
++static void ath10k_mac_rx_ba_closed(struct ath10k *ar,
++				    struct ieee80211_sta *sta, u16 tid)
++{
++	struct ath10k_sta *arsta = (struct ath10k_sta *)sta->drv_priv;
++	bool race = false, reopen = false;
++
++	spin_lock_bh(&ar->data_lock);
++	WRITE_ONCE(arsta->rx_ba_have, arsta->rx_ba_have & ~BIT(tid));
++	if (arsta->rx_ba_stopping & BIT(tid)) {
++		arsta->rx_ba_stopping &= ~BIT(tid);
++		race = (arsta->rx_ba_want & BIT(tid)) &&
++		       ar->state == ATH10K_STATE_ON;
++	} else {
++		/* mac80211 did this on its own, and has told the peer */
++		arsta->rx_ba_want &= ~BIT(tid);
++	}
++
++	if (race) {
++		ath10k_rx_ba_stats[ATH10K_RX_BA_RACES]++;
++		reopen = READ_ONCE(ath10k_rx_ba_fix) > 0;
++		if (reopen)
++			ieee80211_start_rx_ba_session_offl(arsta->arvif->vif,
++							   sta->addr, tid);
++	}
++	spin_unlock_bh(&ar->data_lock);
++
++	if (race && __ratelimit(&ath10k_rx_ba_rs))
++		ath10k_info(ar, "sta %pM tid %u: rx block-ack session closed and opened again at once%s\n",
++			    sta->addr, tid, reopen ? "" : ", mac80211 lost it");
++}
++
++static void ath10k_mac_rx_ba_missing(struct ath10k *ar,
++				     struct ieee80211_sta *sta, u16 tid)
++{
++	struct ath10k_sta *arsta = (struct ath10k_sta *)sta->drv_priv;
++	bool want, reopen;
++
++	spin_lock_bh(&ar->data_lock);
++	if (arsta->rx_ba_have & BIT(tid)) {
++		spin_unlock_bh(&ar->data_lock);
++		return;
++	}
++
++	want = arsta->rx_ba_want & BIT(tid);
++	ath10k_rx_ba_stats[ATH10K_RX_BA_MISSING]++;
++	reopen = READ_ONCE(ath10k_rx_ba_fix) > 1 && ar->state == ATH10K_STATE_ON;
++	if (reopen) {
++		arsta->rx_ba_want |= BIT(tid);
++		ieee80211_start_rx_ba_session_offl(arsta->arvif->vif,
++						   sta->addr, tid);
++	}
++	spin_unlock_bh(&ar->data_lock);
++
++	if (__ratelimit(&ath10k_rx_ba_rs))
++		ath10k_info(ar, "sta %pM tid %u: A-MPDUs without an rx block-ack session, the firmware %s%s\n",
++			    sta->addr, tid,
++			    want ? "reported one" : "did not report one",
++			    reopen ? ", opening it" : "");
++}
++
++#define ATH10K_RX_BA_MISS_TIME	(HZ / 5)
++
++/* Called for received unicast data, in the rx path of one radio at a time.
++ * Look for A-MPDUs that keep coming in without a session to reorder them.
++ */
++void ath10k_mac_rx_ba_check(struct ath10k *ar, struct ieee80211_sta *sta,
++			    const struct sk_buff *skb)
++{
++	const struct ieee80211_rx_status *status = IEEE80211_SKB_RXCB((struct sk_buff *)skb);
++	struct ieee80211_hdr *hdr = (struct ieee80211_hdr *)skb->data;
++	struct ath10k_sta *arsta = (struct ath10k_sta *)sta->drv_priv;
++	unsigned long now = jiffies, first, last;
++	bool ampdu;
++	u8 tid;
++
++	if (!ieee80211_is_data_qos(hdr->frame_control) ||
++	    skb_headlen(skb) < ieee80211_hdrlen(hdr->frame_control))
++		return;
++
++	tid = ieee80211_get_tid(hdr);
++	if (tid >= IEEE80211_NUM_UPS)
++		return;
++
++	/* Not the last frame of a PPDU: there is more than one */
++	ampdu = (status->flag & (RX_FLAG_AMPDU_DETAILS | RX_FLAG_AMPDU_IS_LAST)) ==
++		RX_FLAG_AMPDU_DETAILS;
++
++	if (READ_ONCE(arsta->rx_ba_have) & BIT(tid)) {
++		ath10k_rx_ba_stats[ampdu ? ATH10K_RX_BA_FRAMES_AMPDU :
++					   ATH10K_RX_BA_FRAMES_OTHER]++;
++		return;
++	}
++
++	if (!ampdu)
++		return;
++
++	first = READ_ONCE(arsta->rx_ba_miss_first[tid]);
++	last = arsta->rx_ba_miss_last[tid];
++	arsta->rx_ba_miss_last[tid] = now;
++	if (!first || time_after(now, last + ATH10K_RX_BA_MISS_TIME)) {
++		WRITE_ONCE(arsta->rx_ba_miss_first[tid], now ?: 1);
++		return;
++	}
++
++	if (time_before(now, first + ATH10K_RX_BA_MISS_TIME))
++		return;
++
++	WRITE_ONCE(arsta->rx_ba_miss_first[tid], 0);
++	ath10k_mac_rx_ba_missing(ar, sta, tid);
++}
++
+ static int ath10k_ampdu_action(struct ieee80211_hw *hw,
+ 			       struct ieee80211_vif *vif,
+ 			       struct ieee80211_ampdu_params *params)
+@@ -10083,10 +10278,13 @@
+ 
+ 	switch (action) {
+ 	case IEEE80211_AMPDU_RX_START:
+-	case IEEE80211_AMPDU_RX_STOP:
+ 		/* HTT AddBa/DelBa events trigger mac80211 Rx BA session
+-		 * creation/removal. Do we need to verify this?
++		 * creation/removal.
+ 		 */
++		ath10k_mac_rx_ba_opened(ar, sta, tid);
++		return 0;
++	case IEEE80211_AMPDU_RX_STOP:
++		ath10k_mac_rx_ba_closed(ar, sta, tid);
+ 		return 0;
+ 	case IEEE80211_AMPDU_TX_START:
+ 	case IEEE80211_AMPDU_TX_STOP_CONT:
+--- a/ath10k-7.4/mac.h
++++ b/ath10k-7.4/mac.h
+@@ -40,6 +40,10 @@
+ struct ath10k *ath10k_mac_create(size_t priv_size);
+ void ath10k_mac_destroy(struct ath10k *ar);
+ void ath10k_mac_ba_watch(struct ath10k *ar, struct ieee80211_txq *txq, bool failed);
++void ath10k_mac_rx_ba_event(struct ath10k *ar, struct ath10k_vif *arvif,
++			    struct ath10k_peer *peer, u16 tid, bool start);
++void ath10k_mac_rx_ba_check(struct ath10k *ar, struct ieee80211_sta *sta,
++			    const struct sk_buff *skb);
+ int ath10k_mac_register(struct ath10k *ar);
+ void ath10k_mac_unregister(struct ath10k *ar);
+ struct ath10k_vif *ath10k_get_arvif(struct ath10k *ar, u32 vdev_id);
